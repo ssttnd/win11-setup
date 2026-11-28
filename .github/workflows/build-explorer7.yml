@@ -1,14 +1,16 @@
 # Builds explorer7 (Windows 7 explorer.exe wrapper, GPLv3) from source, because the Windows 11 fork
-# publishes no binaries. The artifact is used by win7/modules/60-Shell.ps1; it is not committed.
+# publishes no binaries. Steps mirror the upstream msbuild.yml. The artifact is used by the Shell module.
 name: build-explorer7
 on:
   workflow_dispatch:
     inputs:
       ref:
         description: explorer7-w11 commit, tag or branch
-        default: master
+        default: main
   push:
     paths: ['.github/workflows/build-explorer7.yml']
+permissions:
+  contents: read
 jobs:
   build:
     runs-on: windows-latest
@@ -16,28 +18,30 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: EnzoRedstone/explorer7-w11
-          ref: ${{ github.event.inputs.ref || '' }}
-          path: src
-          submodules: recursive
-      - uses: microsoft/setup-msbuild@v2
-      - name: List solution
-        shell: pwsh
+          ref: ${{ github.event.inputs.ref || 'main' }}
+          submodules: 'true'
+      - uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: amd64
+      - name: Clone minhook
+        run: git clone https://github.com/TsudaKageyu/minhook.git
+      - name: Build minhook
+        shell: cmd
         run: |
-          Get-ChildItem src -Recurse -Include *.sln,*.vcxproj | Select-Object -ExpandProperty FullName
-          git -C src log -1 --format='%H %cd %s'
-      - name: Build
-        shell: pwsh
-        run: |
-          $sln = Get-ChildItem src -Recurse -Filter *.sln | Select-Object -First 1
-          msbuild $sln.FullName /m /p:Configuration=Release /p:Platform=x64 /v:minimal
+          cd .\minhook\build\VC17\
+          msbuild MinHookVC17.sln /p:Configuration=Release /p:Platform=x64
+          copy /Y .\lib\Release\libMinHook.x64.lib ..\..\..\explorerwrapper\
+      - name: Compile explorerwrapper
+        run: msbuild explorerwrapper.sln /p:Configuration=Release /p:Platform=x64
       - name: Collect
         shell: pwsh
         run: |
           New-Item out -ItemType Directory | Out-Null
-          Get-ChildItem src -Recurse -Include *.exe,*.dll | Where-Object { $_.FullName -match '\\(x64\\)?Release\\' } | Copy-Item -Destination out
-          Get-ChildItem src -Recurse -Include '*.reg','README*' -Depth 2 | Copy-Item -Destination out -ErrorAction SilentlyContinue
-          if (Test-Path src\theme) { Copy-Item src\theme out\theme -Recurse }
-          Get-ChildItem out -Recurse | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash, $_.FullName }
+          Copy-Item .\Release\* out -Recurse
+          foreach ($f in 'Import Me.reg','README.md','README.txt') { if (Test-Path $f) { Copy-Item $f out } }
+          if (Test-Path theme) { Copy-Item theme out\theme -Recurse }
+          git log -1 --format='%H %cd %s' | Set-Content out\SOURCE_COMMIT.txt
+          Get-ChildItem out -Recurse -File | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.FullName.Substring((Resolve-Path out).Path.Length + 1) }
       - uses: actions/upload-artifact@v4
         with:
           name: explorer7-x64
