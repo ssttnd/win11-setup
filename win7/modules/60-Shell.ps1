@@ -181,6 +181,7 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
         Set-Reg $m $adv 'StoreAppsOnTaskbar' 1
         Set-Reg $m $adv 'ColorizationOptions' 1
         Set-Reg $m $adv 'UseTaskbarPinning' 1
+        Set-Reg $m $adv 'FirstRunVersionCheck' 1  # skip the one-time "build not supported" box that blocks startup on 24H2+
 
         # Switch scripts, desktop shortcuts and the logon watchdog
         $sw = Join-Path $dir 'Switch-Shell.ps1'
