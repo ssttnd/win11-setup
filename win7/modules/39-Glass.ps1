@@ -67,8 +67,9 @@ function Get-PdbId([string]$Path) {
         }
 
         # Win7 Aero look. effectType 1 = Aero (order in the GUI: Blur, Aero, Acrylic, Mica, MicaAlt).
-        # Blend colour = Win7 default "Sky" (ARGB 0x6B74B8FC).
-        $sky = [uint32]0x6B74B8FC
+        # Blend colour = Win7 default "Sky" (ARGB 0x6B74B8FC). DWMBlurGlass stores colours as ABGR (COLORREF + alpha),
+        # so the bytes are swapped here; with ARGB the glass comes out yellow.
+        $sky = [uint32]0x6BFCB874
         @"
 [config]
 applyglobal=true
