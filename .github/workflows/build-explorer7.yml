@@ -10,7 +10,7 @@ on:
   push:
     paths: ['.github/workflows/build-explorer7.yml']
 permissions:
-  contents: read
+  contents: write   # to publish the build as a release the Shell module downloads by pinned hash
 jobs:
   build:
     runs-on: windows-latest
@@ -46,3 +46,16 @@ jobs:
         with:
           name: explorer7-x64
           path: out
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha = (git rev-parse HEAD).Trim()
+          $tag = "explorer7-w11-$($sha.Substring(0,7))"
+          Compress-Archive out\* explorer7-x64.zip
+          Copy-Item out\wrp64.dll wrp64.dll
+          $notes = "explorer7 wrapper (GPLv3) built from https://github.com/EnzoRedstone/explorer7-w11/commit/$sha by run ${{ github.run_id }}. Contains no Microsoft files."
+          gh release delete $tag -R ${{ github.repository }} -y --cleanup-tag 2>$null
+          gh release create $tag wrp64.dll explorer7-x64.zip -R ${{ github.repository }} --title $tag --notes $notes
+          Get-FileHash wrp64.dll, explorer7-x64.zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" }

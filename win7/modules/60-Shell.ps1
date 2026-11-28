@@ -1,0 +1,205 @@
+# The real Windows 7 taskbar and Start menu: genuine Win7 explorer.exe from the payload, run through the
+# explorer7 wrapper (wrp64.dll, GPLv3, built from source by .github/workflows/build-explorer7.yml).
+# The shell is set per user (HKCU Winlogon\Shell). If the Win7 taskbar does not come up, the module and a
+# logon watchdog switch back to the Windows 11 shell on their own. Desktop shortcuts switch shells by hand.
+$script:Ex7Url  = 'https://github.com/ssttnd/win11-setup/releases/download/explorer7-w11-5885b80/wrp64.dll'
+$script:Ex7Hash = ''   # pinned after the release build; empty = log the hash only
+
+function Get-Ex7Dir { Join-Path $env:ProgramFiles 'Win7ify\explorer7' }
+
+# Rewrites the names of imported DLLs inside a PE file in place (new name must not be longer).
+# Also clears the bound-import directory and the import descriptors' timestamps, so the loader binds fresh.
+function Set-PeImportNames([string]$Path, [hashtable]$Map) {
+    $b = [IO.File]::ReadAllBytes($Path)
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    if ([BitConverter]::ToUInt32($b, $pe) -ne 0x4550) { throw "$Path is not a PE file" }
+    $opt = $pe + 24
+    if ([BitConverter]::ToUInt16($b, $opt) -ne 0x20B) { throw "$Path is not a 64-bit PE file" }
+    $ddir = $opt + 112
+    $nsec = [BitConverter]::ToUInt16($b, $pe + 6)
+    $secTab = $opt + [BitConverter]::ToUInt16($b, $pe + 20)
+    $toOff = {
+        param([uint32]$rva)
+        for ($i = 0; $i -lt $nsec; $i++) {
+            $s = $secTab + 40 * $i
+            $va = [BitConverter]::ToUInt32($b, $s + 12); $sz = [Math]::Max([BitConverter]::ToUInt32($b, $s + 8), [BitConverter]::ToUInt32($b, $s + 16)); $raw = [BitConverter]::ToUInt32($b, $s + 20)
+            if ($rva -ge $va -and $rva -lt $va + $sz) { return [int]($rva - $va + $raw) }
+        }
+        throw "RVA 0x{0:X} outside sections" -f $rva
+    }
+    $impRva = [BitConverter]::ToUInt32($b, $ddir + 1 * 8)
+    $d = & $toOff $impRva
+    $done = @()
+    while ($true) {
+        $nameRva = [BitConverter]::ToUInt32($b, $d + 12)
+        if ($nameRva -eq 0) { break }
+        $n = & $toOff $nameRva
+        $end = [Array]::IndexOf($b, [byte]0, $n)
+        $name = [Text.Encoding]::ASCII.GetString($b, $n, $end - $n)
+        $key = @($Map.Keys | Where-Object { $_ -ieq $name })
+        if ($key) {
+            $new = [Text.Encoding]::ASCII.GetBytes($Map[$key[0]])
+            if ($new.Length -gt $end - $n) { throw "import name '$($Map[$key[0]])' is longer than '$name'" }
+            for ($i = $n; $i -le $end; $i++) { $b[$i] = 0 }
+            [Array]::Copy($new, 0, $b, $n, $new.Length)
+            for ($i = 4; $i -lt 8; $i++) { $b[$d + $i] = 0 }        # TimeDateStamp = 0 (not bound)
+            $done += $name
+        }
+        $d += 20
+    }
+    for ($i = 0; $i -lt 8; $i++) { $b[$ddir + 11 * 8 + $i] = 0 }   # no bound imports
+    for ($i = 0; $i -lt 4; $i++) { $b[$opt + 64 + $i] = 0 }        # checksum (not checked for .exe)
+    [IO.File]::WriteAllBytes($Path, $b)
+    return $done
+}
+
+# Small scripts the user runs from the desktop / that run at logon. They need no admin rights.
+$script:SwitchScript = @'
+param([ValidateSet('7','11','watchdog')][string]$To)
+$k = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
+$ex7 = Join-Path $PSScriptRoot 'explorer.exe'
+Add-Type -Namespace W7 -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern System.IntPtr FindWindow(string c, string w);'
+function Start-Shell([string]$Exe) {
+    Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
+    Start-Sleep 2
+    if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process $Exe }
+}
+switch ($To) {
+    '7'  { Set-ItemProperty $k Shell $ex7; Start-Shell $ex7 }
+    '11' { Remove-ItemProperty $k Shell -ErrorAction SilentlyContinue; Start-Shell "$env:WINDIR\explorer.exe" }
+    'watchdog' {
+        # At logon: if the Windows 7 taskbar is not up within 45 s, fall back to the Windows 11 shell.
+        $cur = (Get-ItemProperty $k -ErrorAction SilentlyContinue).Shell
+        if ($cur -ne $ex7) { return }
+        for ($i = 0; $i -lt 45; $i++) {
+            if ([W7.U]::FindWindow('Shell_TrayWnd', $null) -ne [IntPtr]::Zero) {
+                $p = Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $ex7 }
+                if ($p) { return }
+            }
+            Start-Sleep 1
+        }
+        Remove-ItemProperty $k Shell -ErrorAction SilentlyContinue
+        Start-Shell "$env:WINDIR\explorer.exe"
+        Add-Content (Join-Path $env:LOCALAPPDATA 'Win7ify-shell.log') "$(Get-Date -Format s) Windows 7 taskbar did not start, switched back to Windows 11 shell"
+    }
+}
+'@
+
+# Runs a program in the signed-in user's desktop session without admin rights (explorer must not run elevated).
+function Start-AsUser([string]$Exe, [string]$Arguments = '') {
+    $user = (Get-CimInstance Win32_ComputerSystem).UserName
+    $name = 'Win7ify-RunAsUser'
+    $a = if ($Arguments) { New-ScheduledTaskAction -Execute $Exe -Argument $Arguments } else { New-ScheduledTaskAction -Execute $Exe }
+    $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    Register-ScheduledTask -TaskName $name -Action $a -Principal $p -Force | Out-Null
+    Start-ScheduledTask -TaskName $name
+    Start-Sleep 2
+    Unregister-ScheduledTask -TaskName $name -Confirm:$false
+}
+
+function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
+    if (-not ('W7.U' -as [type])) {
+        Add-Type -Namespace W7 -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern System.IntPtr FindWindow(string c, string w);'
+    }
+    for ($i = 0; $i -lt $Seconds; $i++) {
+        $p = Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }
+        if ($p -and [W7.U]::FindWindow('Shell_TrayWnd', $null) -ne [IntPtr]::Zero) { return $true }
+        Start-Sleep 1
+    }
+    return $false
+}
+
+@{
+    Name  = 'Shell'
+    Apply = {
+        Assert-Payload
+        $m = 'Shell'
+        if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { throw 'The Windows 7 shell needs 64-bit Windows.' }
+        $src = Get-Payload 'Windows\explorer.exe' 'x64'
+        if (-not $src) { throw 'No 64-bit Windows 7 explorer.exe in the payload: run Extract with an x64 Windows 7 ISO.' }
+        $lang = Get-PayloadLang
+        if (-not (Test-Path "$env:WINDIR\System32\vcruntime140.dll") -or -not (Test-Path "$env:WINDIR\System32\vcruntime140_1.dll")) {
+            Write-Step 'Visual C++ runtime (needed by the wrapper)'
+            $vc = Get-Download 'https://aka.ms/vs/17/release/vc_redist.x64.exe' ''
+            $sig = Get-AuthenticodeSignature $vc
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch 'O=Microsoft Corporation') { throw "vc_redist.x64.exe is not signed by Microsoft ($($sig.Status))" }
+            Start-Process $vc -ArgumentList '/install', '/quiet', '/norestart' -Wait
+            Write-Ok 'Visual C++ runtime installed'
+        }
+
+        $dir = Get-Ex7Dir
+        if (-not (Test-Path $dir)) { Add-CreatedPath $m $dir }
+        New-Item -ItemType Directory -Path (Join-Path $dir $lang) -Force | Out-Null
+        Write-Step 'explorer7 wrapper'
+        $wrp = Get-Download $script:Ex7Url $script:Ex7Hash
+        Copy-Item $wrp (Join-Path $dir 'wrp64.dll') -Force
+
+        Write-Step 'Windows 7 explorer.exe (patched to load the wrapper)'
+        $exe = Join-Path $dir 'explorer.exe'
+        Copy-Item $src $exe -Force
+        foreach ($mui in "Windows\$lang\explorer.exe.mui", "Windows\System32\$lang\shell32.dll.mui") {
+            $f = Get-Payload $mui 'x64'
+            if ($f) { Copy-Item $f (Join-Path $dir $lang) -Force } else { Write-Warn2 "missing in payload: $mui" }
+        }
+        $patched = Set-PeImportNames $exe @{ 'SHLWAPI.dll' = 'wrp64.dll'; 'OLE32.dll' = 'wrp64.dll'; 'EXPLORERFRAME.dll' = 'wrp64.dll' }
+        if (@($patched) -notcontains 'SHLWAPI.dll' -and @($patched | Where-Object { $_ -ieq 'shlwapi.dll' }).Count -eq 0) { throw "import patch failed (patched: $($patched -join ', '))" }
+        Write-Ok "imports redirected to wrp64.dll: $($patched -join ', ')"
+
+        Write-Step 'genuine Windows 7 Aero style for the taskbar and Start menu'
+        $aero = Get-Payload 'Windows\Resources\Themes\Aero' 'x64'
+        if ($aero) {
+            & robocopy.exe $aero (Join-Path $dir 'theme\Aero') /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+            if (-not (Test-Path (Join-Path $dir "theme\Aero\$lang\aero.msstyles.mui"))) { Write-Warn2 "theme\Aero\$lang\aero.msstyles.mui missing, explorer7 may ignore the style" }
+            Set-Reg $m 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced' 'Theme' 'Aero\aero' 'String'
+            Write-Ok 'Aero (Windows 7 SP1) style'
+        } else { Write-Warn2 'Aero theme folder not in payload; the wrapper default is used' }
+
+        $adv = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
+        Set-Reg $m $adv 'EnableImmersive' 1        # Settings and Store apps keep working
+        Set-Reg $m $adv 'StoreAppsInStart' 0       # Win7 All Programs list without Store apps
+        Set-Reg $m $adv 'StoreAppsOnTaskbar' 1
+        Set-Reg $m $adv 'ColorizationOptions' 1
+        Set-Reg $m $adv 'UseTaskbarPinning' 1
+
+        # Switch scripts, desktop shortcuts and the logon watchdog
+        $sw = Join-Path $dir 'Switch-Shell.ps1'
+        Set-Content $sw $script:SwitchScript -Encoding UTF8
+        $ps = "$env:WINDIR\System32\WindowsPowerShell\v1.0\powershell.exe"
+        $desk = [Environment]::GetFolderPath('CommonDesktopDirectory')
+        foreach ($s in @(@{ N = 'Windows 7 shell'; A = '7' }, @{ N = 'Windows 11 shell'; A = '11' })) {
+            $lnk = Join-Path $desk "$($s.N).lnk"
+            if (-not (Test-Path $lnk)) { Add-CreatedPath $m $lnk }
+            New-Shortcut $lnk $ps "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$sw`" -To $($s.A)"
+        }
+        $user = (Get-CimInstance Win32_ComputerSystem).UserName
+        Register-ScheduledTask -TaskName 'Win7ify Shell Watchdog' -Force `
+            -Action (New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$sw`" -To watchdog") `
+            -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
+            -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited) | Out-Null
+        Write-Ok 'shortcuts "Windows 7 shell" / "Windows 11 shell" on the desktop, logon watchdog registered'
+
+        # Live test: start the Win7 shell as the signed-in user; keep it only if the taskbar comes up.
+        Write-Step 'starting the Windows 7 taskbar (automatic fallback in 25 s if it fails)'
+        Set-Reg $m 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon' 'Shell' $exe 'String'
+        Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
+        Start-Sleep 2
+        Start-AsUser $exe
+        if (Test-Win7Taskbar $exe 25) {
+            Write-Ok 'Windows 7 taskbar and Start menu are running'
+        } else {
+            Write-Warn2 'Windows 7 taskbar did not appear, switching back to the Windows 11 shell'
+            Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
+            Undo-Module $m
+            Start-AsUser "$env:WINDIR\explorer.exe"
+            throw 'explorer7 failed to start on this build; the Windows 11 shell was restored'
+        }
+    }
+    Undo = {
+        Unregister-ScheduledTask -TaskName 'Win7ify Shell Watchdog' -Confirm:$false -ErrorAction SilentlyContinue
+        Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$(Get-Ex7Dir)*" } | Stop-Process -Force
+        Start-Sleep 2
+        Undo-Module 'Shell'
+        if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-AsUser "$env:WINDIR\explorer.exe" }
+        Write-Ok 'Windows 11 shell restored'
+    }
+}
