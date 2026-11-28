@@ -1,6 +1,7 @@
 # The real Windows 7 taskbar and Start menu: genuine Win7 explorer.exe from the payload, run through the
 # explorer7 wrapper (wrp64.dll, GPLv3, built from source by .github/workflows/build-explorer7.yml).
-# The shell is set per user (HKCU Winlogon\Shell). If the Win7 taskbar does not come up, the module and a
+# The shell is set per user through the "Custom User Interface" policy value (HKCU ...\Policies\System\Shell);
+# 25H2 ignores HKCU Winlogon\Shell. If the Win7 taskbar does not come up, the module and a
 # logon watchdog switch back to the Windows 11 shell on their own. Desktop shortcuts switch shells by hand.
 $script:Ex7Url  = 'https://github.com/ssttnd/win11-setup/releases/download/explorer7-w11-5885b80/wrp64.dll'
 $script:Ex7Hash = 'AEE166369770D79B9D1DAFA940F3268B5DE4677677607DD4C97B24216650FEDC'   # release explorer7-w11-5885b80, run 46145329253
@@ -56,7 +57,8 @@ function Set-PeImportNames([string]$Path, [hashtable]$Map) {
 # Small scripts the user runs from the desktop / that run at logon. They need no admin rights.
 $script:SwitchScript = @'
 param([ValidateSet('7','11','watchdog')][string]$To)
-$k = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
+$k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System'
+if (-not (Test-Path $k)) { New-Item $k -Force | Out-Null }
 $ex7 = Join-Path $PSScriptRoot 'explorer.exe'
 Add-Type -Namespace W7 -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern System.IntPtr FindWindow(string c, string w);'
 function Start-Shell([string]$Exe) {
@@ -205,7 +207,7 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
 
         # Live test: start the Win7 shell as the signed-in user; keep it only if the taskbar comes up.
         Write-Step 'starting the Windows 7 taskbar (automatic fallback in 25 s if it fails)'
-        Set-Reg $m 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon' 'Shell' $exe 'String'
+        Set-Reg $m 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System' 'Shell' $exe 'String'
         Restart-UserShell $exe
         if (Test-Win7Taskbar $exe 25) {
             Write-Ok 'Windows 7 taskbar and Start menu are running'
