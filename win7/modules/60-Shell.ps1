@@ -1,6 +1,7 @@
 # The real Windows 7 taskbar and Start menu: genuine Win7 explorer.exe from the payload, run through the
 # explorer7 wrapper (wrp64.dll, GPLv3, built from source by .github/workflows/build-explorer7.yml).
-# The shell is set in HKLM Winlogon\Shell (25H2 ignores both per-user Shell values). If the Win7 taskbar does not come up, the module and a
+# A logon task swaps the Windows 11 explorer for the Win7 one (25H2 ignores per-user Shell values, and explorer7
+# does not start as the machine-wide Shell). If the Win7 taskbar does not come up, the module and a
 # logon watchdog switch back to the Windows 11 shell on their own. Desktop shortcuts switch shells by hand.
 $script:Ex7Url  = 'https://github.com/ssttnd/win11-setup/releases/download/explorer7-w11-5885b80/wrp64.dll'
 $script:Ex7Hash = 'AEE166369770D79B9D1DAFA940F3268B5DE4677677607DD4C97B24216650FEDC'   # release explorer7-w11-5885b80, run 46145329253
@@ -55,7 +56,7 @@ function Set-PeImportNames([string]$Path, [hashtable]$Map) {
 
 # Switch script used by the desktop shortcuts (run as administrator) and by the logon watchdog (elevated task).
 $script:SwitchScript = @'
-param([ValidateSet('7','11','watchdog')][string]$To)
+param([ValidateSet('7','11','logon')][string]$To)
 $wl  = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $ex7 = Join-Path $PSScriptRoot 'explorer.exe'
 $w11 = "$env:WINDIR\explorer.exe"
@@ -73,18 +74,24 @@ function Start-Shell([string]$Exe) {
         Start-Sleep 4
     } finally { Set-ItemProperty $wl AutoRestartShell 1 -Type DWord }
 }
+$mk = 'HKCU:\Software\Win7ify'
+if (-not (Test-Path $mk)) { New-Item $mk -Force | Out-Null }
 switch ($To) {
-    '7'  { Set-ItemProperty $wl Shell $ex7; Start-Shell $ex7 }
-    '11' { Set-ItemProperty $wl Shell 'explorer.exe'; Start-Shell $w11 }
-    'watchdog' {
-        # At logon: if the Windows 7 taskbar is not up within 45 s, go back to the Windows 11 shell for good.
-        if ((Get-ItemProperty $wl).Shell -ne $ex7) { return }
-        for ($i = 0; $i -lt 45; $i++) {
+    '7'  { Set-ItemProperty $mk ShellMode '7';  Start-Shell $ex7 }
+    '11' { Set-ItemProperty $mk ShellMode '11'; Start-Shell $w11 }
+    'logon' {
+        # Winlogon always starts the Windows 11 explorer (25H2 ignores per-user Shell values, and explorer7
+        # does not start at all when it is the machine-wide Shell). So replace it right after logon.
+        if ((Get-ItemProperty $mk -ErrorAction SilentlyContinue).ShellMode -ne '7') { return }
+        for ($i = 0; $i -lt 30 -and -not (Get-Process explorer -ErrorAction SilentlyContinue); $i++) { Start-Sleep 1 }
+        Start-Sleep 3
+        Start-Shell $ex7
+        for ($i = 0; $i -lt 30; $i++) {
             if ([W7.U]::FindWindow('Shell_TrayWnd', $null) -ne [IntPtr]::Zero -and
                 (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $ex7 })) { return }
             Start-Sleep 1
         }
-        Set-ItemProperty $wl Shell 'explorer.exe'
+        Set-ItemProperty $mk ShellMode '11'
         Start-Shell $w11
         Add-Content (Join-Path $env:ProgramData 'Win7ify\shell-watchdog.log') "$(Get-Date -Format s) Windows 7 taskbar did not start, switched back to the Windows 11 shell"
     }
@@ -242,16 +249,18 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
             -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
             -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited) `
             -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew) | Out-Null
-        Register-ScheduledTask -TaskName 'Win7ify Shell Watchdog' -Force `
-            -Action (New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$sw`" -To watchdog") `
+        Unregister-ScheduledTask -TaskName 'Win7ify Shell Watchdog' -Confirm:$false -ErrorAction SilentlyContinue
+        Register-ScheduledTask -TaskName 'Win7ify Shell' -Force `
+            -Action (New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$sw`" -To logon") `
             -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
             -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest) | Out-Null
         Write-Ok 'shortcuts "Windows 7 shell" / "Windows 11 shell" on the desktop, logon watchdog registered'
 
         # Live test: start the Win7 shell as the signed-in user; keep it only if the taskbar comes up.
         Write-Step 'starting the Windows 7 taskbar (automatic fallback in 25 s if it fails)'
-        # Machine-wide shell: 25H2 ignores the per-user Shell values (HKCU Winlogon and the Custom User Interface policy).
-        Set-Reg $m 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' 'Shell' $exe 'String'
+        # The Shell value is left alone: 25H2 ignores the per-user ones and explorer7 refuses to start as the
+        # machine-wide Shell. The 'Win7ify Shell' logon task swaps the shell instead (ShellMode 7/11).
+        Set-Reg $m 'HKCU:\Software\Win7ify' 'ShellMode' '7' 'String'
         Restart-UserShell $exe
         if (Test-Win7Taskbar $exe 25) {
             Write-Ok 'Windows 7 taskbar and Start menu are running'
@@ -263,7 +272,7 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
             Write-Warn2 "explorer processes: $($running -join ', ')"
             Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001, 1026; StartTime = (Get-Date).AddMinutes(-2) } -ErrorAction SilentlyContinue |
                 Where-Object Message -match 'explorer' | Select-Object -First 3 | ForEach-Object { Write-Warn2 ("event {0}: {1}" -f $_.Id, ($_.Message -replace '\s+', ' ')) }
-            Unregister-ScheduledTask -TaskName 'Win7ify Shell Watchdog' -Confirm:$false -ErrorAction SilentlyContinue
+            Unregister-ScheduledTask -TaskName 'Win7ify Shell' -Confirm:$false -ErrorAction SilentlyContinue
             Undo-Module $m
             Restart-UserShell "$env:WINDIR\explorer.exe"
             throw 'explorer7 failed to start on this build; the Windows 11 shell was restored'
@@ -271,6 +280,7 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
     }
     Undo = {
         Unregister-ScheduledTask -TaskName 'Win7ify Shell Watchdog' -Confirm:$false -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName 'Win7ify Shell' -Confirm:$false -ErrorAction SilentlyContinue
         Stop-ScheduledTask -TaskName 'Win7ify Taskbar Glass' -ErrorAction SilentlyContinue
         Unregister-ScheduledTask -TaskName 'Win7ify Taskbar Glass' -Confirm:$false -ErrorAction SilentlyContinue
         Undo-Module 'Shell'
