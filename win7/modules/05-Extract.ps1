@@ -40,6 +40,7 @@ function Copy-FromImage([string]$Root, [string]$Rel, [string]$Dest) {
         $dst = Join-Path $Dest $Rel.Substring(0, $Rel.Length - 2)
         if (-not (Test-Path $src)) { Write-Warn2 "not in image: $Rel"; return }
         & robocopy.exe $src $dst /E /R:1 /W:1 /NFL /NDL /NJH /NJS /NP | Out-Null
+        if ($LASTEXITCODE -ge 8) { Write-Warn2 "robocopy failed ($LASTEXITCODE) for $Rel" }
     } else {
         $src = Join-Path $Root $Rel
         if (-not (Test-Path $src)) { Write-Warn2 "not in image: $Rel"; return }
@@ -51,10 +52,29 @@ function Copy-FromImage([string]$Root, [string]$Rel, [string]$Dest) {
 
 # Reads the Win7 default sound scheme (event -> wav) from the image's default user hive,
 # so the Sounds module reproduces Microsoft's own mapping instead of a guessed one.
+function Invoke-Native([string]$Exe, [string[]]$Arguments) {
+    # Runs a console tool without letting its stderr become a terminating error; returns the exit code.
+    $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+    try { $out = & $Exe @Arguments 2>&1; $code = $LASTEXITCODE }
+    finally { $ErrorActionPreference = $old }
+    if ($code -ne 0) { Write-Warn2 "$Exe $($Arguments -join ' ') -> exit $code : $($out -join ' ')" }
+    return $code
+}
+
+# Reads the Win7 default sound scheme (event -> wav) from the image's default user hive,
+# so the Sounds module reproduces Microsoft's own mapping instead of a guessed one.
+# Never fatal: on any problem the Sounds module falls back to its built-in map.
 function Export-SoundScheme([string]$Root, [string]$OutJson) {
     $hive = Join-Path $Root 'Users\Default\NTUSER.DAT'
     if (-not (Test-Path $hive)) { Write-Warn2 'default user hive not found, Sounds will use the built-in map'; return }
-    & reg.exe load 'HKU\W7DEF' $hive | Out-Null
+    # Load a copy from a short path (reg.exe fails on long mount paths; the image is read-only anyway).
+    $copy = Join-Path $script:StateDir 'w7def.dat'
+    Copy-Item $hive $copy -Force
+    if ((Invoke-Native 'reg.exe' @('load', 'HKU\W7DEF', $copy)) -ne 0) {
+        Write-Warn2 'could not load the Win7 default hive, Sounds will use the built-in map'
+        Remove-Item $copy -Force -ErrorAction SilentlyContinue
+        return
+    }
     try {
         $base = 'Registry::HKEY_USERS\W7DEF\AppEvents\Schemes\Apps'
         $map = @()
@@ -71,9 +91,13 @@ function Export-SoundScheme([string]$Root, [string]$OutJson) {
         }
         if ($map) { ConvertTo-Json $map | Set-Content $OutJson -Encoding UTF8; Write-Ok "sound scheme: $($map.Count) events" }
         else { Write-Warn2 'default hive has no sound scheme, Sounds will use the built-in map' }
+    } catch {
+        Write-Warn2 "reading the Win7 sound scheme failed: $_"
     } finally {
-        [gc]::Collect(); Start-Sleep -Milliseconds 500
-        & reg.exe unload 'HKU\W7DEF' | Out-Null
+        [gc]::Collect(); [gc]::WaitForPendingFinalizers(); Start-Sleep -Milliseconds 500
+        Invoke-Native 'reg.exe' @('unload', 'HKU\W7DEF') | Out-Null
+        Remove-Item $copy -Force -ErrorAction SilentlyContinue
+        Remove-Item "$copy.LOG*" -Force -ErrorAction SilentlyContinue
     }
 }
 
@@ -110,7 +134,7 @@ function Export-SoundScheme([string]$Root, [string]$OutJson) {
                 Write-Ok "using '$($pick.ImageName)' $arch $lang"
 
                 $dest = Join-Path $script:StateDir "payload\$arch"
-                $mnt  = Join-Path $env:TEMP "win7ify-mnt-$arch"
+                $mnt  = Join-Path $script:StateDir "mnt-$arch"
                 New-Item -ItemType Directory -Path $mnt -Force | Out-Null
                 Mount-WindowsImage -ImagePath $wim -Index $pick.ImageIndex -Path $mnt -ReadOnly | Out-Null
 

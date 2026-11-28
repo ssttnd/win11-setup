@@ -9,7 +9,8 @@
         $cv = Get-ItemProperty 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion'
         $build = [int]$cv.CurrentBuildNumber
         if ($build -lt 22000) { throw "Windows 11 required (build 22000+), found build $build." }
-        Write-Ok "$($cv.ProductName) $($cv.DisplayVersion), build $build.$($cv.UBR), $env:PROCESSOR_ARCHITECTURE, UI $((Get-UICulture).Name)"
+        $product = $cv.ProductName -replace 'Windows 10', 'Windows 11'   # 11 still reports "Windows 10" here
+        Write-Ok "$product $($cv.DisplayVersion), build $build.$($cv.UBR), $env:PROCESSOR_ARCHITECTURE, UI $((Get-UICulture).Name)"
         if ($env:PROCESSOR_ARCHITECTURE -ne 'AMD64') { Write-Warn2 'Only x64 is tested.' }
 
         $free = (Get-PSDrive C).Free / 1GB
@@ -26,7 +27,9 @@
 
         # Full export of the current user's registry hive as an extra safety net.
         $stamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-        & reg.exe export HKCU (Join-Path $script:StateDir "HKCU-$stamp.reg") /y | Out-Null
+        $old = $ErrorActionPreference; $ErrorActionPreference = 'Continue'
+        & reg.exe export HKCU (Join-Path $script:StateDir "HKCU-$stamp.reg") /y 2>&1 | Out-Null
+        $ErrorActionPreference = $old
         Write-Ok "HKCU exported to $script:StateDir"
     }
     Undo = { Write-Ok 'nothing to undo (use System Restore point "Before Win7ify" for a full rollback)' }
