@@ -3,6 +3,7 @@
     Name  = 'Debloat'
     Apply = {
         $m   = 'Debloat'
+        $script:ProvWarned = $false
         $adv = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
 
         # Widgets (policy works even where TaskbarDa is locked by UCPD on 24H2+)
@@ -40,9 +41,11 @@
                 try { Remove-AppxPackage -Package $_.PackageFullName -ErrorAction Stop; Write-Ok "removed app $a" }
                 catch { Write-Warn2 "could not remove $a : $_" }
             }
-            Get-AppxProvisionedPackage -Online | Where-Object DisplayName -eq $a | ForEach-Object {
-                Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction SilentlyContinue | Out-Null
-            }
+            try {
+                Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object DisplayName -eq $a | ForEach-Object {
+                    Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction SilentlyContinue | Out-Null
+                }
+            } catch { if (-not $script:ProvWarned) { Write-Warn2 "cannot list provisioned apps (new users may still get them): $_"; $script:ProvWarned = $true } }
         }
         Write-Ok 'Windows 11 extras turned off'
     }

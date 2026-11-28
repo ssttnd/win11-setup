@@ -28,6 +28,21 @@ function Ensure-Key([string]$Path) {
     return $true
 }
 
+# Opens (creating if needed) a key given as 'HKCU:\...' / 'HKLM:\...' through the .NET API.
+# The .NET API is used because New-ItemProperty on PowerShell 5.1 rejects '' (the default value).
+function Open-RegKey([string]$Path, [switch]$Create) {
+    if ($Path -notmatch '^(HKCU|HKLM|HKCR|HKU):\\?(.*)$') { throw "unsupported registry path $Path" }
+    $hive = switch ($Matches[1]) {
+        'HKCU' { [Microsoft.Win32.Registry]::CurrentUser }
+        'HKLM' { [Microsoft.Win32.Registry]::LocalMachine }
+        'HKCR' { [Microsoft.Win32.Registry]::ClassesRoot }
+        'HKU'  { [Microsoft.Win32.Registry]::Users }
+    }
+    $sub = $Matches[2].TrimEnd('\')
+    if ($Create) { return $hive.CreateSubKey($sub, $true) }
+    return $hive.OpenSubKey($sub, $true)
+}
+
 # Sets a registry value and records the previous state in the journal so Undo can restore it.
 # Module = owning module name; Name '' or '(default)' = the key's default value.
 function Set-Reg {
@@ -39,25 +54,27 @@ function Set-Reg {
         [ValidateSet('DWord','QWord','String','ExpandString','Binary','MultiString')] [string]$Type = 'DWord'
     )
     if ($Name -eq '(default)') { $Name = '' }
-    $keyExisted = Ensure-Key $Path
-    $prev = $null; $prevType = $null; $existed = $false
+    $keyExisted = [bool](Test-Path -LiteralPath $Path)
+    $key = Open-RegKey $Path -Create
     try {
-        $item = Get-Item -LiteralPath $Path
-        if ($item.GetValueNames() -contains $Name) {
+        $prev = $null; $prevType = $null; $existed = $false
+        if ($key.GetValueNames() -contains $Name) {
             $existed  = $true
-            $prev     = $item.GetValue($Name, $null, 'DoNotExpandEnvironmentNames')
-            $prevType = $item.GetValueKind($Name).ToString()
+            $prev     = $key.GetValue($Name, $null, 'DoNotExpandEnvironmentNames')
+            $prevType = $key.GetValueKind($Name).ToString()
         }
-    } catch {}
-    # Skip journaling if this module already recorded this value (keeps the ORIGINAL state on re-runs).
-    $already = Get-Journal | Where-Object { $_.Kind -eq 'reg' -and $_.Path -eq $Path -and $_.Name -eq $Name }
-    if (-not $already) {
-        Add-JournalEntry ([pscustomobject]@{
-            Kind='reg'; Module=$Module; Path=$Path; Name=$Name
-            Existed=$existed; Value=$prev; Type=$prevType; KeyExisted=$keyExisted
-        })
-    }
-    New-ItemProperty -LiteralPath $Path -Name $Name -Value $Value -PropertyType $Type -Force | Out-Null
+        # Keep the ORIGINAL state on re-runs: journal each value only once.
+        $already = Get-Journal | Where-Object { $_.Kind -eq 'reg' -and $_.Path -eq $Path -and $_.Name -eq $Name }
+        if (-not $already) {
+            Add-JournalEntry ([pscustomobject]@{
+                Kind='reg'; Module=$Module; Path=$Path; Name=$Name
+                Existed=$existed; Value=$prev; Type=$prevType; KeyExisted=$keyExisted
+            })
+        }
+        if ($Type -eq 'DWord') { $Value = [int]$Value }
+        if ($Type -eq 'QWord') { $Value = [long]$Value }
+        $key.SetValue($Name, $Value, [Microsoft.Win32.RegistryValueKind]$Type)
+    } finally { $key.Close() }
 }
 
 # Restores every registry value a module changed, newest first, then drops those journal entries.
@@ -68,13 +85,20 @@ function Undo-Module([string]$Module) {
     foreach ($e in $mine) {
         if ($e.Kind -ne 'reg') { continue }
         try {
-            if ($e.Existed) {
-                New-ItemProperty -LiteralPath $e.Path -Name $e.Name -Value $e.Value -PropertyType $e.Type -Force | Out-Null
-            } elseif (Test-Path $e.Path) {
-                Remove-ItemProperty -LiteralPath $e.Path -Name $e.Name -ErrorAction SilentlyContinue
-                if (-not $e.KeyExisted -and -not (Get-Item $e.Path).GetValueNames().Count -and -not (Get-ChildItem $e.Path)) {
-                    Remove-Item $e.Path -Force -ErrorAction SilentlyContinue
-                }
+            $key = Open-RegKey $e.Path
+            if ($key) {
+                try {
+                    if ($e.Existed) {
+                        $v = $e.Value
+                        if ($e.Type -eq 'DWord') { $v = [int]$v } elseif ($e.Type -eq 'QWord') { $v = [long]$v }
+                        elseif ($e.Type -eq 'MultiString') { $v = [string[]]@($v) } elseif ($e.Type -eq 'Binary') { $v = [byte[]]@($v) }
+                        $key.SetValue($e.Name, $v, [Microsoft.Win32.RegistryValueKind]$e.Type)
+                    } else {
+                        $key.DeleteValue($e.Name, $false)
+                    }
+                    $empty = ($key.ValueCount -eq 0 -and $key.SubKeyCount -eq 0)
+                } finally { $key.Close() }
+                if (-not $e.Existed -and -not $e.KeyExisted -and $empty) { Remove-Item -LiteralPath $e.Path -Force -ErrorAction SilentlyContinue }
             }
         } catch { Write-Warn2 "could not restore $($e.Path)\$($e.Name): $_" }
     }
