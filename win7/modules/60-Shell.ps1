@@ -179,7 +179,10 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
         Set-Reg $m $adv 'EnableImmersive' 1        # Settings and Store apps keep working
         Set-Reg $m $adv 'StoreAppsInStart' 0       # Win7 All Programs list without Store apps
         Set-Reg $m $adv 'StoreAppsOnTaskbar' 1
-        Set-Reg $m $adv 'ColorizationOptions' 1
+        # Taskbar glass: plain blur-behind is gone on Win11, so use explorer7's acrylic mode (3) tinted with
+        # the regular DWM colorization (AcrylicColorization 3 = Win7 "Sky" set by the Theme module).
+        Set-Reg $m $adv 'ColorizationOptions' 3
+        Set-Reg $m $adv 'AcrylicColorization' 3
         Set-Reg $m $adv 'UseTaskbarPinning' 1
         Set-Reg $m $adv 'FirstRunVersionCheck' 1  # skip the one-time "build not supported" box that blocks startup on 24H2+
 
