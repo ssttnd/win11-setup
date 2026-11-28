@@ -15,6 +15,10 @@
 | `scripts/03-power-plans.ps1 -Log <файл>` | Создаёт три схемы питания: **Quiet** (турбобуст выкл, EPP 70), **Balanced+** (экономный турбобуст, EPP 40), **Performance** (агрессивный турбобуст, EPP 0). |
 | `scripts/04-russian-keyboard.ps1` | Русская раскладка вторым языком, Alt+Shift / Win+Space. |
 
+## Windows 7
+
+`win7/Win7ify.ps1` — превращает Windows 11 в Windows 7, см. [win7/README.md](win7/README.md).
+
 ## Откат
 
 - Приложения ставятся обратно из Microsoft Store.
