@@ -14,8 +14,11 @@
 
 ## Не работает / в работе
 
-- [ ] **Стиль окон Aero** (кнопки свернуть/закрыть, рамки). SecureUxTheme загружен в winlogon, но Aero7-11 на 25H2 не грузится:
-      `SetSystemVisualStyle` → 0x80070002 (файл не найден). Пробуем Aero11 (SandTechStuff/Aero11), затем патч uxtheme через Windhawk.
+- [ ] **Стиль окон Aero** (кнопки свернуть/закрыть, рамки). SecureUxTheme загружен в winlogon, но тема не применяется:
+      **Защитник Windows удаляет .msstyles как `Trojan:Win32/PShellDown.SB`** (severity 5) в момент применения (процесс rundll32.exe).
+      Так удалены `aero7-11 round.msstyles` (17:56) и `Aero11\Seven\aero11_seven_shiny.msstyles` (Aero11 1.5, 18:03).
+      Отсюда `SetSystemVisualStyle` → 0x80070002 (файл не найден) для Aero7-11 и 0x800700E1 (ERROR_VIRUS_INFECTED) для Aero11.
+      Похоже на ложное срабатывание (хэши совпадают с релизами GitHub). **Ждём решения владельца**: исключение Defender для папки темы (вручную), отправка в Microsoft как false positive, или без темы окон.
 - [ ] **Панель Win7 при входе**. 25H2 игнорирует HKCU `Winlogon\Shell` и `Policies\System\Shell`. Переделано на HKLM `Winlogon\Shell` (926a9e7), ждёт проверки при следующем входе.
 - [ ] **Панель задач без матового стекла**: почти прозрачная, область уведомлений сплошным голубым блоком. Пробуем `ColorizationOptions`/`AcrylicColorization`.
 - [ ] **Окна папок**: открывается Проводник Win11 (вкладки, командная панель). Нужен вид Win7 (меню «Упорядочить», панель сведений).
@@ -37,3 +40,5 @@
 - Без `en-US\explorer.exe.mui` explorer7 молча завершается.
 - Winlogon сам перезапускает проводник Win11 после kill: на время переключения `AutoRestartShell=0`.
 - Тема SecureUxTheme действует только в новой сессии.
+- Defender удаляет сторонние .msstyles (Aero7-11, Aero11) при применении темы: `Trojan:Win32/PShellDown.SB`. Скрипт сам исключения не добавляет.
+- `Start-Process -Wait` ждёт и дочерние процессы: с `DWMBlurGlass.exe` (оставляет `runhost`) зависает навсегда.
