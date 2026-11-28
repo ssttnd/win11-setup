@@ -1,0 +1,44 @@
+# Builds explorer7 (Windows 7 explorer.exe wrapper, GPLv3) from source, because the Windows 11 fork
+# publishes no binaries. The artifact is used by win7/modules/60-Shell.ps1; it is not committed.
+name: build-explorer7
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: explorer7-w11 commit, tag or branch
+        default: master
+  push:
+    paths: ['.github/workflows/build-explorer7.yml']
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: EnzoRedstone/explorer7-w11
+          ref: ${{ github.event.inputs.ref || '' }}
+          path: src
+          submodules: recursive
+      - uses: microsoft/setup-msbuild@v2
+      - name: List solution
+        shell: pwsh
+        run: |
+          Get-ChildItem src -Recurse -Include *.sln,*.vcxproj | Select-Object -ExpandProperty FullName
+          git -C src log -1 --format='%H %cd %s'
+      - name: Build
+        shell: pwsh
+        run: |
+          $sln = Get-ChildItem src -Recurse -Filter *.sln | Select-Object -First 1
+          msbuild $sln.FullName /m /p:Configuration=Release /p:Platform=x64 /v:minimal
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item out -ItemType Directory | Out-Null
+          Get-ChildItem src -Recurse -Include *.exe,*.dll | Where-Object { $_.FullName -match '\\(x64\\)?Release\\' } | Copy-Item -Destination out
+          Get-ChildItem src -Recurse -Include '*.reg','README*' -Depth 2 | Copy-Item -Destination out -ErrorAction SilentlyContinue
+          if (Test-Path src\theme) { Copy-Item src\theme out\theme -Recurse }
+          Get-ChildItem out -Recurse | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256 -ErrorAction SilentlyContinue).Hash, $_.FullName }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: explorer7-x64
+          path: out
