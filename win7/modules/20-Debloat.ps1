@@ -3,7 +3,6 @@
     Name  = 'Debloat'
     Apply = {
         $m   = 'Debloat'
-        $script:ProvWarned = $false
         $adv = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced'
 
         # Widgets (policy works even where TaskbarDa is locked by UCPD on 24H2+)
@@ -33,7 +32,11 @@
         Set-Reg $m $adv 'Start_IrisRecommendations' 0
         Set-Reg $m $adv 'ShowSyncProviderNotifications' 0
 
-        # Inbox apps with no Windows 7 counterpart (re-installable from the Store)
+        # Inbox apps with no Windows 7 counterpart (re-installable from the Store).
+        # Provisioned packages are listed once; without full DISM rights this fails and is skipped.
+        $prov = @()
+        try { $prov = @(Get-AppxProvisionedPackage -Online -ErrorAction Stop) }
+        catch { Write-Warn2 "cannot list provisioned apps, skipping that step (new user accounts may still get them): $($_.Exception.Message)" }
         foreach ($a in 'Microsoft.Copilot','Microsoft.Windows.Ai.Copilot.Provider','MicrosoftWindows.Client.WebExperience',
                        'MicrosoftTeams','MSTeams','Microsoft.BingNews','Microsoft.BingWeather','Microsoft.GetHelp',
                        'Microsoft.Getstarted','Clipchamp.Clipchamp','Microsoft.PowerAutomateDesktop','Microsoft.Todos') {
@@ -41,11 +44,9 @@
                 try { Remove-AppxPackage -Package $_.PackageFullName -ErrorAction Stop; Write-Ok "removed app $a" }
                 catch { Write-Warn2 "could not remove $a : $_" }
             }
-            try {
-                Get-AppxProvisionedPackage -Online -ErrorAction Stop | Where-Object DisplayName -eq $a | ForEach-Object {
-                    Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction SilentlyContinue | Out-Null
-                }
-            } catch { if (-not $script:ProvWarned) { Write-Warn2 "cannot list provisioned apps (new users may still get them): $_"; $script:ProvWarned = $true } }
+            $prov | Where-Object DisplayName -eq $a | ForEach-Object {
+                Remove-AppxProvisionedPackage -Online -PackageName $_.PackageName -ErrorAction SilentlyContinue | Out-Null
+            }
         }
         Write-Ok 'Windows 11 extras turned off'
     }
