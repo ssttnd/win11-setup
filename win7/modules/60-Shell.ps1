@@ -3,7 +3,7 @@
 # The shell is set per user (HKCU Winlogon\Shell). If the Win7 taskbar does not come up, the module and a
 # logon watchdog switch back to the Windows 11 shell on their own. Desktop shortcuts switch shells by hand.
 $script:Ex7Url  = 'https://github.com/ssttnd/win11-setup/releases/download/explorer7-w11-5885b80/wrp64.dll'
-$script:Ex7Hash = ''   # pinned after the release build; empty = log the hash only
+$script:Ex7Hash = 'AEE166369770D79B9D1DAFA940F3268B5DE4677677607DD4C97B24216650FEDC'   # release explorer7-w11-5885b80, run 46145329253
 
 function Get-Ex7Dir { Join-Path $env:ProgramFiles 'Win7ify\explorer7' }
 
