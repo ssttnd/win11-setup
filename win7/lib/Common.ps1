@@ -77,6 +77,9 @@ function Undo-Module([string]$Module) {
             }
         } catch { Write-Warn2 "could not restore $($e.Path)\$($e.Name): $_" }
     }
+    foreach ($e in @($mine | Where-Object { $_.Kind -eq 'path' })) {
+        if (Test-Path $e.Path) { Remove-Item $e.Path -Recurse -Force -ErrorAction SilentlyContinue }
+    }
     $rest = @($all | Where-Object { $_.Module -ne $Module })
     ConvertTo-Json -InputObject $rest -Depth 5 | Set-Content $script:JournalPath -Encoding UTF8
 }
@@ -99,3 +102,52 @@ function Restart-Explorer {
     Start-Sleep -Seconds 2
     if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process explorer.exe }
 }
+
+# Returns the path of a file/folder extracted by the Extract module, preferring the x64 payload.
+# Returns $null when it is missing. -Arch forces one architecture.
+function Get-Payload([string]$Rel, [ValidateSet('any','x64','x86')][string]$Arch = 'any') {
+    $order = switch ($Arch) { 'x64' { @('x64') } 'x86' { @('x86') } default { @('x64','x86') } }
+    foreach ($a in $order) {
+        $p = Join-Path $script:StateDir "payload\$a\$Rel"
+        if (Test-Path $p) { return $p }
+    }
+    return $null
+}
+
+function Get-PayloadLang {
+    foreach ($a in 'x64','x86') {
+        $j = Join-Path $script:StateDir "payload\$a\payload.json"
+        if (Test-Path $j) { return (Get-Content $j -Raw | ConvertFrom-Json).Lang }
+    }
+    return 'en-US'
+}
+
+function Assert-Payload {
+    if (-not (Get-Payload 'payload.json')) { throw 'No Windows 7 payload yet: run the Extract module with -Win7Iso first.' }
+}
+
+# Records a file or folder this tool created, so Undo can delete it.
+function Add-CreatedPath([string]$Module, [string]$Path) {
+    Add-JournalEntry ([pscustomobject]@{ Kind='path'; Module=$Module; Path=$Path })
+}
+
+function Remove-CreatedPaths([string]$Module) {
+    foreach ($e in @(Get-Journal | Where-Object { $_.Module -eq $Module -and $_.Kind -eq 'path' })) {
+        if (Test-Path $e.Path) { Remove-Item $e.Path -Recurse -Force -ErrorAction SilentlyContinue }
+    }
+}
+
+function New-Shortcut([string]$Lnk, [string]$Target, [string]$Arguments = '', [string]$WorkDir = '') {
+    New-Item -ItemType Directory -Path (Split-Path $Lnk) -Force | Out-Null
+    $sh = New-Object -ComObject WScript.Shell
+    $s = $sh.CreateShortcut($Lnk)
+    $s.TargetPath = $Target
+    if ($Arguments) { $s.Arguments = $Arguments }
+    $s.WorkingDirectory = if ($WorkDir) { $WorkDir } else { Split-Path $Target }
+    $s.Save()
+}
+
+Add-Type -Namespace Win7ify -Name Native -MemberDefinition @'
+[DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+public static extern bool SystemParametersInfo(uint action, uint uParam, string vParam, uint winIni);
+'@ -ErrorAction SilentlyContinue

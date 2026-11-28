@@ -11,7 +11,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]   $Win7Iso,          # path to a Windows 7 x64 ISO (needed from phase 2: shell, theme, icons, sounds, apps)
+    [string[]] $Win7Iso,          # one or more Windows 7 SP1 ISOs (x64 needed for the shell; x86 is fine for sounds, cursors, wallpapers, apps)
     [string[]] $Only,
     [string[]] $Skip,
     [switch]   $Undo,
