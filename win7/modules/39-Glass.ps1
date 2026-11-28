@@ -104,16 +104,29 @@ disableOnBattery=false
 disableFramerateLimit=false
 "@ | Set-Content (Join-Path $dir 'data\config.ini') -Encoding Unicode
 
+        # Silent install: the same logon task the DWMBlurGlass GUI's Install button creates, then start it now.
+        # ('DWMBlurGlass.exe install' only opens the window, and its runhost child never exits.)
         $exe = Join-Path $dir 'DWMBlurGlass.exe'
-        $p = Start-Process $exe -ArgumentList 'install' -Wait -PassThru
-        Start-Sleep -Seconds 5
-        $loaded = Get-Process dwm -ErrorAction SilentlyContinue | ForEach-Object { $_.Modules } | Where-Object ModuleName -eq 'DWMBlurGlassExt.dll'
-        if ($loaded) { Write-Ok 'DWMBlurGlass installed and loaded into DWM (Aero glass on)' }
-        else { Write-Warn2 "DWMBlurGlass 'install' exit $($p.ExitCode), not loaded into DWM yet. Opening its window: press Install." ; Start-Process $exe }
+        $user = (Get-CimInstance Win32_ComputerSystem).UserName
+        Register-ScheduledTask -TaskName 'DWMBlurGlass_Extend' -Force `
+            -Action (New-ScheduledTaskAction -Execute $exe -Argument 'runhost') `
+            -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
+            -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest) `
+            -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances Parallel) | Out-Null
+        Start-ScheduledTask -TaskName 'DWMBlurGlass_Extend'
+        $loaded = $null
+        for ($i = 0; $i -lt 20 -and -not $loaded; $i++) {
+            Start-Sleep 1
+            $loaded = Get-Process dwm -ErrorAction SilentlyContinue | ForEach-Object { $_.Modules } | Where-Object ModuleName -eq 'DWMBlurGlassExt.dll'
+        }
+        if ($loaded) { Write-Ok 'DWMBlurGlass loaded into DWM (Aero glass on), starts at every logon' }
+        else { Write-Warn2 'DWMBlurGlass did not load into DWM within 20 s. Open it and press Install:'; Write-Warn2 $exe }
     }
     Undo = {
         $exe = Join-Path $env:ProgramFiles 'Win7ify\DWMBlurGlass\DWMBlurGlass.exe'
-        if (Test-Path $exe) { Start-Process $exe -ArgumentList 'uninstall' -Wait; Start-Sleep 3 }
+        Unregister-ScheduledTask -TaskName 'DWMBlurGlass_Extend' -Confirm:$false -ErrorAction SilentlyContinue
+        Get-Process DWMBlurGlass -ErrorAction SilentlyContinue | Stop-Process -Force
+        Write-Ok 'sign out and back in to unload the glass from DWM'
         Undo-Module 'Glass'
         Write-Ok 'DWMBlurGlass removed'
     }
