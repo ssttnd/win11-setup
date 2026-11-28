@@ -16,18 +16,20 @@
 
 ## Сделано на ПК, но ещё не в скрипте
 
-- [ ] **Иконки Win7**: Windhawk 1.7.3 + мод `icon-resource-redirect` (Resource Redirect), который подменяет imageres/shell32/imagesp1/zipfldr/ddores/wmploc файлами Win7 из `C:\Program Files\Win7ify\Icons`. Мод ставился через окно Windhawk: нужно автоматизировать (компиляция мода встроенным clang или копирование готовой dll + ключи `HKLM\SOFTWARE\Windhawk\Engine\Mods`).
+- [ ] **Иконки Win7**: Windhawk 1.7.3 + мод `icon-resource-redirect` 1.3 (dll `icon-resource-redirect_1.3_127393.dll`). Настройки в `HKLM\SOFTWARE\Windhawk\Engine\Mods\icon-resource-redirect\Settings`: `redirectionResourcePaths[0..5].original` = `%SystemRoot%\System32\<dll>`, `.redirect` = `C:\Program Files\Win7ify\Icons\<dll>` для imageres, shell32, imagesp1, zipfldr, ddores, wmploc. Применяется `ie4uinit -show` (от пользователя) + перезапуск Проводника. Мод ставился через окно Windhawk: автоматизировать (копирование готовой dll + эти ключи). Подробности в `PC-TEST-NOTES.md`.
 - [ ] **Кнопки панели без подписей**: в StartAllBack «Combine taskbar buttons → Always, hide labels» выставлено руками; найти значение в `HKCU\Software\StartIsBack` и добавить в модуль.
 
 ## Не работает / дальше
 
 - [ ] Свечение под текстом заголовка слишком сильное: рисует сам стиль Aero11 (TEXTGLOWSIZE), настройки OpenGlass не влияют. Варианты: поправить msstyles (msstyleEditor) или другой вариант Aero11.
 - [ ] В Проводнике остаётся кнопка новой вкладки «+»: в StartAllBack опции нет. Попробовать мод Windhawk `win7-command-bar` или отключение вкладок.
+- [ ] Одноцветные значки справа в меню Пуск.
 - [ ] Шрифт Segoe UI Variable вместо Segoe UI.
 - [ ] Анимации окон и экран «Подождите» Win7 (моды `win7-window-animations-restorer`, `win7-please-wait-restorer`), рамки `w11-dwm-fix`, меню трея `aero-tray`.
 - [ ] Экран входа и загрузки в стиле Win7, звук запуска.
 - [ ] Закрепить SHA-256 vc_redist в `optional/60-Explorer7.ps1` (или проверять только подпись Microsoft).
-- [ ] Обновить описание PR #1 и раздел архитектуры в плане.
+- [ ] Обновить раздел архитектуры в плане (описание PR #1 обновлено).
+- [ ] В конце убрать автозапуск окна прогресса `HKCU\...\Run\Win7ifyProgress`.
 
 ## Отказались (и почему)
 
