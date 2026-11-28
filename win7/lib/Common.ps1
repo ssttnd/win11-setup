@@ -11,7 +11,8 @@ function Write-Warn2([string]$Text){ Write-Host "    warn: $Text" -ForegroundCol
 function Get-Journal {
     if (Test-Path $script:JournalPath) {
         $raw = Get-Content $script:JournalPath -Raw
-        if ($raw) { return @(ConvertFrom-Json $raw) }
+        # Windows PowerShell 5.1 returns a JSON array as ONE object; enumerate it so callers get entries.
+        if ($raw -and $raw.Trim() -ne '[]') { return @((ConvertFrom-Json $raw) | ForEach-Object { $_ } | Where-Object { $_ -and $_.PSObject.Properties['Kind'] }) }
     }
     return @()
 }
