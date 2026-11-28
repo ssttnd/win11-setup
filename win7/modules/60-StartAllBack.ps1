@@ -31,6 +31,15 @@ $script:SabHash = 'F6AC577834E948C0145CB7BFE5744AE029106BB108D3DF909097FDA4F170E
         Set-Reg $m $k 'FrameStyle' 2              # Windows 7 File Explorer (command bar, menu, details pane)
         Set-Reg $m $k 'TaskbarLargerIcons' 1
         Set-Reg $m $k 'TaskbarCenterIcons' 0
+        Set-Reg $m $k 'TaskbarBlur' 1             # glass with blur, like Win7
+        Set-Reg $m $k 'StartMenuBlur' 1
+        Set-Reg $m $k 'TaskbarTranslucentEffect' 0  # no "dynamic transparency"
+        Set-Reg $m $k 'NavBarGlass' 1             # glass address bar in Explorer
+        Set-Reg $m $k 'BottomDetails' 1           # Win7 details pane at the bottom
+        Set-Reg $m $k 'RestyleIcons' 1
+        Set-Reg $m $k 'SysTrayStyle' 2
+        Set-Reg $m $k 'LegacyTaskbar' 1
+        Set-Reg $m $k 'DriveGrouping' 1
         Restart-Explorer
         Write-Ok 'Windows 7 Start menu, taskbar and File Explorer'
     }
