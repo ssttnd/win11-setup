@@ -60,9 +60,13 @@ $k = 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $ex7 = Join-Path $PSScriptRoot 'explorer.exe'
 Add-Type -Namespace W7 -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern System.IntPtr FindWindow(string c, string w);'
 function Start-Shell([string]$Exe) {
-    Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
-    for ($i = 0; $i -lt 6; $i++) { Start-Sleep 1; if (Get-Process explorer -ErrorAction SilentlyContinue) { return } }
-    Start-Process $Exe
+    # Windows may respawn its own explorer right after the kill; replace it until the wanted one runs.
+    for ($i = 0; $i -lt 8; $i++) {
+        Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -ne $Exe } | Stop-Process -Force
+        Start-Sleep 1
+        if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process $Exe; Start-Sleep 3 }
+        if (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }) { return }
+    }
 }
 switch ($To) {
     '7'  { Set-ItemProperty $k Shell $ex7; Start-Shell $ex7 }
@@ -96,12 +100,22 @@ function Start-AsUser([string]$Exe, [string]$Arguments = '') {
     Start-ScheduledTask -TaskName 'Win7ify RunAsUser'
 }
 
-# Stops explorer and starts the shell set in Winlogon\Shell. Winlogon itself usually restarts the shell
-# (as the user, not elevated); only if it does not, it is started through the task above.
+# Replaces the running shell with $Exe, started as the signed-in user (not elevated).
+# Winlogon's AutoRestartShell would otherwise respawn the Windows 11 explorer first, so it is off meanwhile.
 function Restart-UserShell([string]$Exe) {
-    Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
-    for ($i = 0; $i -lt 6; $i++) { Start-Sleep 1; if (Get-Process explorer -ErrorAction SilentlyContinue) { return } }
-    Start-AsUser $Exe
+    $wl = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
+    $old = (Get-Item $wl).GetValue('AutoRestartShell', 1)
+    Set-ItemProperty $wl AutoRestartShell 0 -Type DWord
+    try {
+        for ($i = 0; $i -lt 5; $i++) {
+            $p = @(Get-Process explorer -ErrorAction SilentlyContinue)
+            if (-not $p) { break }
+            $p | Stop-Process -Force
+            Start-Sleep 1
+        }
+        Start-AsUser $Exe
+        Start-Sleep 4
+    } finally { Set-ItemProperty $wl AutoRestartShell $old -Type DWord }
 }
 
 function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
@@ -193,6 +207,10 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
             Write-Ok 'Windows 7 taskbar and Start menu are running'
         } else {
             Write-Warn2 'Windows 7 taskbar did not appear, switching back to the Windows 11 shell'
+            $running = @(Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object { $_.Path })
+            Write-Warn2 "explorer processes: $($running -join ', ')"
+            Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001, 1026; StartTime = (Get-Date).AddMinutes(-2) } -ErrorAction SilentlyContinue |
+                Where-Object Message -match 'explorer' | Select-Object -First 3 | ForEach-Object { Write-Warn2 ("event {0}: {1}" -f $_.Id, ($_.Message -replace '\s+', ' ')) }
             Undo-Module $m
             Restart-UserShell "$env:WINDIR\explorer.exe"
             throw 'explorer7 failed to start on this build; the Windows 11 shell was restored'
