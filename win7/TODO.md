@@ -1,44 +1,45 @@
 # Win7ify: статус и TODO
 
-Обновлено: 2026-11-28. Тестовый ПК: Windows 11 Pro 25H2, build 26200.7171.
+Обновлено: 2026-11-28, вечер. Тестовый ПК: Windows 11 Pro 25H2, build 26200.7171.
 
 ## Работает (проверено на ПК)
 
-- [x] Удаление Windhawk и Open-Shell (`10-Cleanup`)
+- [x] Удаление старых Windhawk-твиков и Open-Shell (`10-Cleanup`)
 - [x] Отключение виджетов, Copilot, Recall, рекламы (`20-Debloat`)
 - [x] Классическое контекстное меню, Проводник открывается на «Компьютер» (`30-ExplorerBasics`)
+- [x] Стиль окон Aero11 «Seven»: кнопки и рамки Win7 (`38-Theme`, SecureUxTheme). Нужно ручное исключение Defender
+- [x] Стекло Windows 7 на окнах: размытие, цвет «Небо» (`39-Glass`, OpenGlass 3.0.2)
 - [x] Звуки, курсоры Aero и обои Harmony из Win7 (`40`–`42`)
 - [x] Калькулятор, Paint, WordPad, Записки, Ножницы, игры и гаджеты из Win7 (`50-Apps`)
-- [x] Стекло Aero на рамках окон, цвет Sky (`39-Glass`, DWMBlurGlass)
-- [x] Настоящая панель задач и меню Пуск из Win7 (`60-Shell`, explorer7, собран из исходников в Actions)
+- [x] Пуск с шаром, панель задач со стеклом, Проводник с меню, «Упорядочить» и панелью сведений (`60-StartAllBack`)
+- [x] Классический Блокнот (после удаления Store-версии)
 
-## Не работает / в работе
+## Сделано на ПК, но ещё не в скрипте
 
-- [ ] **Стиль окон Aero** (кнопки свернуть/закрыть, рамки). SecureUxTheme загружен в winlogon, но тема не применяется:
-      **Защитник Windows удаляет .msstyles как `Trojan:Win32/PShellDown.SB`** (severity 5) в момент применения (процесс rundll32.exe).
-      Так удалены `aero7-11 round.msstyles` (17:56) и `Aero11\Seven\aero11_seven_shiny.msstyles` (Aero11 1.5, 18:03).
-      Отсюда `SetSystemVisualStyle` → 0x80070002 (файл не найден) для Aero7-11 и 0x800700E1 (ERROR_VIRUS_INFECTED) для Aero11.
-      Похоже на ложное срабатывание (хэши совпадают с релизами GitHub). **Ждём решения владельца**: исключение Defender для папки темы (вручную), отправка в Microsoft как false positive, или без темы окон.
-- [ ] **Панель Win7 при входе**. 25H2 игнорирует HKCU `Winlogon\Shell` и `Policies\System\Shell`. Переделано на HKLM `Winlogon\Shell` (926a9e7), ждёт проверки при следующем входе.
-- [ ] **Панель задач без матового стекла**: почти прозрачная, область уведомлений сплошным голубым блоком. Пробуем `ColorizationOptions`/`AcrylicColorization`.
-- [ ] **Окна папок**: открывается Проводник Win11 (вкладки, командная панель). Нужен вид Win7 (меню «Упорядочить», панель сведений).
+- [ ] **Иконки Win7**: Windhawk 1.7.3 + мод `icon-resource-redirect` (Resource Redirect), который подменяет imageres/shell32/imagesp1/zipfldr/ddores/wmploc файлами Win7 из `C:\Program Files\Win7ify\Icons`. Мод ставился через окно Windhawk: нужно автоматизировать (компиляция мода встроенным clang или копирование готовой dll + ключи `HKLM\SOFTWARE\Windhawk\Engine\Mods`).
+- [ ] **Кнопки панели без подписей**: в StartAllBack «Combine taskbar buttons → Always, hide labels» выставлено руками; найти значение в `HKCU\Software\StartIsBack` и добавить в модуль.
 
-## Дальше
+## Не работает / дальше
 
-- [ ] Иконки Win7 и звук запуска (скрытый движок Windhawk, Resource Redirect)
-- [ ] Рамки Win7 («Bring Back the Borders!» через скрытый движок)
-- [ ] Классический Блокнот из Win7 (добавить в Extract и Apps)
-- [ ] Шрифт Segoe UI вместо Segoe UI Variable
-- [ ] Экран входа и загрузки в стиле Win7
-- [ ] Закрепить SHA-256 для vc_redist (или проверять только подпись Microsoft)
-- [ ] Обновить описание PR #1 и раздел архитектуры в плане
+- [ ] Свечение под текстом заголовка слишком сильное: рисует сам стиль Aero11 (TEXTGLOWSIZE), настройки OpenGlass не влияют. Варианты: поправить msstyles (msstyleEditor) или другой вариант Aero11.
+- [ ] В Проводнике остаётся кнопка новой вкладки «+»: в StartAllBack опции нет. Попробовать мод Windhawk `win7-command-bar` или отключение вкладок.
+- [ ] Шрифт Segoe UI Variable вместо Segoe UI.
+- [ ] Анимации окон и экран «Подождите» Win7 (моды `win7-window-animations-restorer`, `win7-please-wait-restorer`), рамки `w11-dwm-fix`, меню трея `aero-tray`.
+- [ ] Экран входа и загрузки в стиле Win7, звук запуска.
+- [ ] Закрепить SHA-256 vc_redist в `optional/60-Explorer7.ps1` (или проверять только подпись Microsoft).
+- [ ] Обновить описание PR #1 и раздел архитектуры в плане.
+
+## Отказались (и почему)
+
+- **explorer7** (настоящий explorer.exe Win7, `optional/60-Explorer7.ps1`): на 25H2 работает, но Пуск и область уведомлений непрозрачно-белые, окна UAC и Защитника не видны, при входе стартовать не умеет (25H2 игнорирует пользовательский Shell, а машинный Shell ломает запуск). Размытие панели удалось только внешним acrylic accent.
+- **DWMBlurGlass 2.3.1**: на 25H2 уронил DWM (`DWMBlurGlassExt.dll`, 0xc0000005) и выкинул из сеанса. Заменён на OpenGlass.
+- **Aero7-11**: на 25H2 не грузится, автор считает его устаревшим. Заменён на Aero11.
 
 ## Известные грабли (25H2)
 
-- `DWMBlurGlass.exe install` не ставит молча: модуль сам создаёт задачу `DWMBlurGlass_Extend`. Конфиг перечитывается только после перезапуска dwm. Цвета хранятся в ABGR.
-- explorer7 показывает одноразовое окно «build not supported», и пока оно открыто, панель не создаётся. Модуль ставит `FirstRunVersionCheck=1`.
-- Без `en-US\explorer.exe.mui` explorer7 молча завершается.
-- Winlogon сам перезапускает проводник Win11 после kill: на время переключения `AutoRestartShell=0`.
-- Тема SecureUxTheme действует только в новой сессии.
-- Defender удаляет сторонние .msstyles (Aero7-11, Aero11) при применении темы: `Trojan:Win32/PShellDown.SB`. Скрипт сам исключения не добавляет.
-- `Start-Process -Wait` ждёт и дочерние процессы: с `DWMBlurGlass.exe` (оставляет `runhost`) зависает навсегда.
+- Defender удаляет сторонние .msstyles (Aero7-11, Aero11) как `Trojan:Win32/PShellDown.SB`: нужно исключение для папки темы, которое пользователь добавляет сам. Скрипт исключения не добавляет.
+- Тема через SecureUxTheme начинает действовать в новой сессии.
+- Не перезапускать dwm много раз подряд: сторонние DWM-расширения могут упасть и завершить сеанс.
+- `Start-Process -Wait` ждёт и дочерние процессы: с программами, оставляющими фоновый процесс, зависает навсегда.
+- Под explorer7 окна UWP (Безопасность Windows) и запросы UAC не видны.
+- explorer7: одноразовое окно «build not supported» блокирует запуск (`FirstRunVersionCheck=1`), без `en-US\explorer.exe.mui` он молча завершается, Winlogon сам перезапускает проводник Win11 после kill (`AutoRestartShell=0` на время переключения).

@@ -17,6 +17,9 @@ function Invoke-Uninstall($Program, [string]$SilentArgs) {
     Name  = 'Cleanup'
     Apply = {
         # Windhawk: stop it, uninstall (NSIS, /S = silent), then remove mods, settings and leftovers.
+        # Skipped once Win7ify uses Windhawk itself (Win7 icons via Resource Redirect).
+        if (Test-Path "$env:ProgramFiles\Win7ify\Icons") { Write-Ok 'Windhawk is used by Win7ify for icons, kept' }
+        else {
         Get-Process windhawk -ErrorAction SilentlyContinue | Stop-Process -Force
         $wh = @(Get-InstalledProgram 'Windhawk*')
         foreach ($p in $wh) { Invoke-Uninstall $p '/S' }
@@ -26,6 +29,7 @@ function Invoke-Uninstall($Program, [string]$SilentArgs) {
         }
         foreach ($k in 'HKLM:\SOFTWARE\Windhawk', 'HKCU:\SOFTWARE\Windhawk') {
             if (Test-Path $k) { Remove-Item $k -Recurse -Force; Write-Ok "removed $k" }
+        }
         }
 
         # Open-Shell: stop the menu, uninstall (MSI), remove settings.
@@ -39,7 +43,7 @@ function Invoke-Uninstall($Program, [string]$SilentArgs) {
         if (Test-Path "$env:ProgramFiles\Open-Shell") { Remove-Item "$env:ProgramFiles\Open-Shell" -Recurse -Force -ErrorAction SilentlyContinue }
 
         # Report other tools that would fight the Win7 shell or theme.
-        foreach ($n in 'StartAllBack*', 'ExplorerPatcher*', 'StartIsBack*', 'Rectify11*', 'UltraUXThemePatcher*') {
+        foreach ($n in 'ExplorerPatcher*', 'Rectify11*', 'UltraUXThemePatcher*') {
             Get-InstalledProgram $n | ForEach-Object { Write-Warn2 "also installed, may conflict: $($_.DisplayName)" }
         }
         Restart-Explorer
