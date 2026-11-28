@@ -1,7 +1,6 @@
 # The real Windows 7 taskbar and Start menu: genuine Win7 explorer.exe from the payload, run through the
 # explorer7 wrapper (wrp64.dll, GPLv3, built from source by .github/workflows/build-explorer7.yml).
-# The shell is set per user through the "Custom User Interface" policy value (HKCU ...\Policies\System\Shell);
-# 25H2 ignores HKCU Winlogon\Shell. If the Win7 taskbar does not come up, the module and a
+# The shell is set in HKLM Winlogon\Shell (25H2 ignores both per-user Shell values). If the Win7 taskbar does not come up, the module and a
 # logon watchdog switch back to the Windows 11 shell on their own. Desktop shortcuts switch shells by hand.
 $script:Ex7Url  = 'https://github.com/ssttnd/win11-setup/releases/download/explorer7-w11-5885b80/wrp64.dll'
 $script:Ex7Hash = 'AEE166369770D79B9D1DAFA940F3268B5DE4677677607DD4C97B24216650FEDC'   # release explorer7-w11-5885b80, run 46145329253
@@ -54,42 +53,48 @@ function Set-PeImportNames([string]$Path, [hashtable]$Map) {
     return $done
 }
 
-# Small scripts the user runs from the desktop / that run at logon. They need no admin rights.
+# Switch script used by the desktop shortcuts (run as administrator) and by the logon watchdog (elevated task).
 $script:SwitchScript = @'
 param([ValidateSet('7','11','watchdog')][string]$To)
-$k = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System'
-if (-not (Test-Path $k)) { New-Item $k -Force | Out-Null }
+$wl  = 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon'
 $ex7 = Join-Path $PSScriptRoot 'explorer.exe'
+$w11 = "$env:WINDIR\explorer.exe"
 Add-Type -Namespace W7 -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern System.IntPtr FindWindow(string c, string w);'
 function Start-Shell([string]$Exe) {
-    # Windows may respawn its own explorer right after the kill; replace it until the wanted one runs.
-    for ($i = 0; $i -lt 8; $i++) {
-        Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -ne $Exe } | Stop-Process -Force
-        Start-Sleep 1
-        if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process $Exe; Start-Sleep 3 }
-        if (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $Exe }) { return }
-    }
+    # This script runs elevated; the shell must not. Start it through a limited task as the signed-in user.
+    Set-ItemProperty $wl AutoRestartShell 0 -Type DWord
+    try {
+        for ($i = 0; $i -lt 5 -and (Get-Process explorer -ErrorAction SilentlyContinue); $i++) { Get-Process explorer | Stop-Process -Force; Start-Sleep 1 }
+        $user = (Get-CimInstance Win32_ComputerSystem).UserName
+        Register-ScheduledTask -TaskName 'Win7ify RunAsUser' -Force -Action (New-ScheduledTaskAction -Execute $Exe) `
+            -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited) `
+            -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries) | Out-Null
+        Start-ScheduledTask -TaskName 'Win7ify RunAsUser'
+        Start-Sleep 4
+    } finally { Set-ItemProperty $wl AutoRestartShell 1 -Type DWord }
 }
 switch ($To) {
-    '7'  { Set-ItemProperty $k Shell $ex7; Start-Shell $ex7 }
-    '11' { Remove-ItemProperty $k Shell -ErrorAction SilentlyContinue; Start-Shell "$env:WINDIR\explorer.exe" }
+    '7'  { Set-ItemProperty $wl Shell $ex7; Start-Shell $ex7 }
+    '11' { Set-ItemProperty $wl Shell 'explorer.exe'; Start-Shell $w11 }
     'watchdog' {
-        # At logon: if the Windows 7 taskbar is not up within 45 s, fall back to the Windows 11 shell.
-        $cur = (Get-ItemProperty $k -ErrorAction SilentlyContinue).Shell
-        if ($cur -ne $ex7) { return }
+        # At logon: if the Windows 7 taskbar is not up within 45 s, go back to the Windows 11 shell for good.
+        if ((Get-ItemProperty $wl).Shell -ne $ex7) { return }
         for ($i = 0; $i -lt 45; $i++) {
-            if ([W7.U]::FindWindow('Shell_TrayWnd', $null) -ne [IntPtr]::Zero) {
-                $p = Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $ex7 }
-                if ($p) { return }
-            }
+            if ([W7.U]::FindWindow('Shell_TrayWnd', $null) -ne [IntPtr]::Zero -and
+                (Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -eq $ex7 })) { return }
             Start-Sleep 1
         }
-        Remove-ItemProperty $k Shell -ErrorAction SilentlyContinue
-        Start-Shell "$env:WINDIR\explorer.exe"
-        Add-Content (Join-Path $env:LOCALAPPDATA 'Win7ify-shell.log') "$(Get-Date -Format s) Windows 7 taskbar did not start, switched back to Windows 11 shell"
+        Set-ItemProperty $wl Shell 'explorer.exe'
+        Start-Shell $w11
+        Add-Content (Join-Path $env:ProgramData 'Win7ify\shell-watchdog.log') "$(Get-Date -Format s) Windows 7 taskbar did not start, switched back to the Windows 11 shell"
     }
 }
 '@
+
+# Marks a .lnk as "Run as administrator" (flag 0x20 in byte 0x15 of the shell link header).
+function Set-LnkRunAsAdmin([string]$Lnk) {
+    $b = [IO.File]::ReadAllBytes($Lnk); $b[0x15] = $b[0x15] -bor 0x20; [IO.File]::WriteAllBytes($Lnk, $b)
+}
 
 # Runs a program in the signed-in user's desktop session without admin rights (explorer must not run elevated).
 # The task is kept (no time limit, so the process is never stopped by Task Scheduler) and reused next time.
@@ -197,17 +202,19 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
             $lnk = Join-Path $desk "$($s.N).lnk"
             if (-not (Test-Path $lnk)) { Add-CreatedPath $m $lnk }
             New-Shortcut $lnk $ps "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$sw`" -To $($s.A)"
+            Set-LnkRunAsAdmin $lnk
         }
         $user = (Get-CimInstance Win32_ComputerSystem).UserName
         Register-ScheduledTask -TaskName 'Win7ify Shell Watchdog' -Force `
             -Action (New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$sw`" -To watchdog") `
             -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
-            -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited) | Out-Null
+            -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest) | Out-Null
         Write-Ok 'shortcuts "Windows 7 shell" / "Windows 11 shell" on the desktop, logon watchdog registered'
 
         # Live test: start the Win7 shell as the signed-in user; keep it only if the taskbar comes up.
         Write-Step 'starting the Windows 7 taskbar (automatic fallback in 25 s if it fails)'
-        Set-Reg $m 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Policies\System' 'Shell' $exe 'String'
+        # Machine-wide shell: 25H2 ignores the per-user Shell values (HKCU Winlogon and the Custom User Interface policy).
+        Set-Reg $m 'HKLM:\SOFTWARE\Microsoft\Windows NT\CurrentVersion\Winlogon' 'Shell' $exe 'String'
         Restart-UserShell $exe
         if (Test-Win7Taskbar $exe 25) {
             Write-Ok 'Windows 7 taskbar and Start menu are running'
