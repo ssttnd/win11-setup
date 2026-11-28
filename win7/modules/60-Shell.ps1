@@ -211,6 +211,7 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
             Write-Warn2 "explorer processes: $($running -join ', ')"
             Get-WinEvent -FilterHashtable @{ LogName = 'Application'; Id = 1000, 1001, 1026; StartTime = (Get-Date).AddMinutes(-2) } -ErrorAction SilentlyContinue |
                 Where-Object Message -match 'explorer' | Select-Object -First 3 | ForEach-Object { Write-Warn2 ("event {0}: {1}" -f $_.Id, ($_.Message -replace '\s+', ' ')) }
+            Unregister-ScheduledTask -TaskName 'Win7ify Shell Watchdog' -Confirm:$false -ErrorAction SilentlyContinue
             Undo-Module $m
             Restart-UserShell "$env:WINDIR\explorer.exe"
             throw 'explorer7 failed to start on this build; the Windows 11 shell was restored'

@@ -46,7 +46,9 @@ $script:Aero711Hash       = '110158beffd7b432f9a1b910f51e4fc61b397e6613139f1bad7
         Start-Process $installed          # Windows applies a .theme when it is opened
         Start-Sleep -Seconds 8
         Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force
-        Write-Ok "applied $($pick.Name)"
+        # SecureUxTheme's hook only takes effect in a new session, so apply the style once more at next sign-in.
+        Set-Reg $m 'HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce' 'Win7ifyTheme' "`"$installed`"" 'String'
+        Write-Ok "applied $($pick.Name); SIGN OUT and back in, the style loads then"
 
         # 4. Win7 behaviour of the frame: light app mode (the style has no dark mode), Win7 "Sky" glass colour.
         $pers = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes\Personalize'
