@@ -176,3 +176,24 @@ Add-Type -Namespace Win7ify -Name Native -MemberDefinition @'
 [DllImport("user32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
 public static extern bool SystemParametersInfo(uint action, uint uParam, string vParam, uint winIni);
 '@ -ErrorAction SilentlyContinue
+
+# Downloads a pinned release file into %ProgramData%\Win7ify\downloads and checks its SHA-256.
+# With no pinned hash it only logs the hash (to pin it in the module afterwards).
+function Get-Download([string]$Url, [string]$Sha256) {
+    $dir = Join-Path $script:StateDir 'downloads'
+    New-Item -ItemType Directory -Path $dir -Force | Out-Null
+    $file = Join-Path $dir ([IO.Path]::GetFileName(([uri]$Url).AbsolutePath))
+    if (-not (Test-Path $file)) {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12
+        $old = $ProgressPreference; $ProgressPreference = 'SilentlyContinue'
+        try { Invoke-WebRequest -Uri $Url -OutFile $file -UseBasicParsing } finally { $ProgressPreference = $old }
+    }
+    $hash = (Get-FileHash $file -Algorithm SHA256).Hash
+    if ($Sha256) {
+        if ($hash -ne $Sha256.ToUpper()) { Remove-Item $file -Force; throw "SHA-256 mismatch for $Url (got $hash)" }
+        Write-Ok "downloaded $([IO.Path]::GetFileName($file)) (SHA-256 verified)"
+    } else {
+        Write-Warn2 "downloaded $([IO.Path]::GetFileName($file)) without a pinned hash: $hash"
+    }
+    return $file
+}
