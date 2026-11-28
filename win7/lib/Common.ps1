@@ -117,7 +117,7 @@ function Get-InstalledProgram([string]$Like) {
     foreach ($r in $roots) {
         if (Test-Path $r) {
             Get-ChildItem $r | ForEach-Object { Get-ItemProperty $_.PSPath } |
-                Where-Object { $_.DisplayName -like $Like }
+                Where-Object { $_.PSObject.Properties['DisplayName'] -and $_.DisplayName -like $Like }
         }
     }
 }

@@ -41,7 +41,7 @@ $script:Aero711Hash       = '110158beffd7b432f9a1b910f51e4fc61b397e6613139f1bad7
         if (-not $pick) { $pick = $themes | Select-Object -First 1 }
         $installed = Join-Path $themesDir $pick.Name
         if (-not (Test-Path $installed)) { $installed = $pick.FullName }
-        $prev = (Get-ItemProperty 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes' -ErrorAction SilentlyContinue).CurrentTheme
+        $prev = (Get-Item 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Themes' -ErrorAction SilentlyContinue | ForEach-Object { $_.GetValue('CurrentTheme') })
         Set-Reg $m 'HKCU:\Software\Win7ify' 'PreviousTheme' ([string]$prev) 'String'
         Start-Process $installed          # Windows applies a .theme when it is opened
         Start-Sleep -Seconds 8
@@ -62,7 +62,7 @@ $script:Aero711Hash       = '110158beffd7b432f9a1b910f51e4fc61b397e6613139f1bad7
         Set-Reg $m 'HKCU:\Software\Microsoft\Windows\DWM' 'ColorizationBlurBalance' 49
     }
     Undo = {
-        $prev = (Get-ItemProperty 'HKCU:\Software\Win7ify' -ErrorAction SilentlyContinue).PreviousTheme
+        $prev = (Get-Item 'HKCU:\Software\Win7ify' -ErrorAction SilentlyContinue | ForEach-Object { $_.GetValue('PreviousTheme') })
         Undo-Module 'Theme'
         if ($prev -and (Test-Path $prev)) { Start-Process $prev; Start-Sleep 8; Get-Process SystemSettings -ErrorAction SilentlyContinue | Stop-Process -Force }
         else { Start-Process (Join-Path $env:WINDIR 'Resources\Themes\aero.theme') }

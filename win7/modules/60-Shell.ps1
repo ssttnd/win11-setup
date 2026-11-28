@@ -61,8 +61,8 @@ $ex7 = Join-Path $PSScriptRoot 'explorer.exe'
 Add-Type -Namespace W7 -Name U -MemberDefinition '[DllImport("user32.dll")] public static extern System.IntPtr FindWindow(string c, string w);'
 function Start-Shell([string]$Exe) {
     Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
-    Start-Sleep 2
-    if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-Process $Exe }
+    for ($i = 0; $i -lt 6; $i++) { Start-Sleep 1; if (Get-Process explorer -ErrorAction SilentlyContinue) { return } }
+    Start-Process $Exe
 }
 switch ($To) {
     '7'  { Set-ItemProperty $k Shell $ex7; Start-Shell $ex7 }
@@ -86,15 +86,22 @@ switch ($To) {
 '@
 
 # Runs a program in the signed-in user's desktop session without admin rights (explorer must not run elevated).
+# The task is kept (no time limit, so the process is never stopped by Task Scheduler) and reused next time.
 function Start-AsUser([string]$Exe, [string]$Arguments = '') {
     $user = (Get-CimInstance Win32_ComputerSystem).UserName
-    $name = 'Win7ify-RunAsUser'
     $a = if ($Arguments) { New-ScheduledTaskAction -Execute $Exe -Argument $Arguments } else { New-ScheduledTaskAction -Execute $Exe }
     $p = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
-    Register-ScheduledTask -TaskName $name -Action $a -Principal $p -Force | Out-Null
-    Start-ScheduledTask -TaskName $name
-    Start-Sleep 2
-    Unregister-ScheduledTask -TaskName $name -Confirm:$false
+    $set = New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries
+    Register-ScheduledTask -TaskName 'Win7ify RunAsUser' -Action $a -Principal $p -Settings $set -Force | Out-Null
+    Start-ScheduledTask -TaskName 'Win7ify RunAsUser'
+}
+
+# Stops explorer and starts the shell set in Winlogon\Shell. Winlogon itself usually restarts the shell
+# (as the user, not elevated); only if it does not, it is started through the task above.
+function Restart-UserShell([string]$Exe) {
+    Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
+    for ($i = 0; $i -lt 6; $i++) { Start-Sleep 1; if (Get-Process explorer -ErrorAction SilentlyContinue) { return } }
+    Start-AsUser $Exe
 }
 
 function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
@@ -142,7 +149,7 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
             if ($f) { Copy-Item $f (Join-Path $dir $lang) -Force } else { Write-Warn2 "missing in payload: $mui" }
         }
         $patched = Set-PeImportNames $exe @{ 'SHLWAPI.dll' = 'wrp64.dll'; 'OLE32.dll' = 'wrp64.dll'; 'EXPLORERFRAME.dll' = 'wrp64.dll' }
-        if (@($patched) -notcontains 'SHLWAPI.dll' -and @($patched | Where-Object { $_ -ieq 'shlwapi.dll' }).Count -eq 0) { throw "import patch failed (patched: $($patched -join ', '))" }
+        if (@($patched) -notcontains 'SHLWAPI.dll') { throw "import patch failed (patched: $($patched -join ', '))" }
         Write-Ok "imports redirected to wrp64.dll: $($patched -join ', ')"
 
         Write-Step 'genuine Windows 7 Aero style for the taskbar and Start menu'
@@ -181,25 +188,21 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
         # Live test: start the Win7 shell as the signed-in user; keep it only if the taskbar comes up.
         Write-Step 'starting the Windows 7 taskbar (automatic fallback in 25 s if it fails)'
         Set-Reg $m 'HKCU:\Software\Microsoft\Windows NT\CurrentVersion\Winlogon' 'Shell' $exe 'String'
-        Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
-        Start-Sleep 2
-        Start-AsUser $exe
+        Restart-UserShell $exe
         if (Test-Win7Taskbar $exe 25) {
             Write-Ok 'Windows 7 taskbar and Start menu are running'
         } else {
             Write-Warn2 'Windows 7 taskbar did not appear, switching back to the Windows 11 shell'
-            Get-Process explorer -ErrorAction SilentlyContinue | Stop-Process -Force
             Undo-Module $m
-            Start-AsUser "$env:WINDIR\explorer.exe"
+            Restart-UserShell "$env:WINDIR\explorer.exe"
             throw 'explorer7 failed to start on this build; the Windows 11 shell was restored'
         }
     }
     Undo = {
         Unregister-ScheduledTask -TaskName 'Win7ify Shell Watchdog' -Confirm:$false -ErrorAction SilentlyContinue
-        Get-Process explorer -ErrorAction SilentlyContinue | Where-Object { $_.Path -like "$(Get-Ex7Dir)*" } | Stop-Process -Force
-        Start-Sleep 2
         Undo-Module 'Shell'
-        if (-not (Get-Process explorer -ErrorAction SilentlyContinue)) { Start-AsUser "$env:WINDIR\explorer.exe" }
+        Restart-UserShell "$env:WINDIR\explorer.exe"
+        Unregister-ScheduledTask -TaskName 'Win7ify RunAsUser' -Confirm:$false -ErrorAction SilentlyContinue
         Write-Ok 'Windows 11 shell restored'
     }
 }

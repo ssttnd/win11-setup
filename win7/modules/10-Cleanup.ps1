@@ -1,6 +1,6 @@
 # Removes shell/theme tools that conflict with the Win7 shell: Windhawk (with all mods) and Open-Shell.
 function Invoke-Uninstall($Program, [string]$SilentArgs) {
-    $cmd = if ($Program.QuietUninstallString) { $Program.QuietUninstallString } else { $Program.UninstallString }
+    $cmd = foreach ($n in 'QuietUninstallString','UninstallString') { if ($Program.PSObject.Properties[$n] -and $Program.$n) { $Program.$n; break } }
     if (-not $cmd) { Write-Warn2 "no uninstall command for $($Program.DisplayName)"; return }
     if ($cmd -match '\{[0-9A-Fa-f-]{36}\}' -and $cmd -match 'msiexec') {
         $p = Start-Process msiexec.exe -ArgumentList "/x $($Matches[0]) /qn /norestart" -Wait -PassThru
