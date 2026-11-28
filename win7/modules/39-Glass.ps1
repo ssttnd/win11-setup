@@ -113,7 +113,12 @@ disableFramerateLimit=false
             -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
             -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Highest) `
             -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances Parallel) | Out-Null
-        Start-ScheduledTask -TaskName 'DWMBlurGlass_Extend'
+        $already = Get-Process dwm -ErrorAction SilentlyContinue | ForEach-Object { $_.Modules } | Where-Object ModuleName -eq 'DWMBlurGlassExt.dll'
+        if ($already) {
+            # Already injected: it only re-reads config.ini when DWM restarts (the screen blinks once).
+            Stop-Process -Name dwm -Force
+            Start-Sleep 2
+        } else { Start-ScheduledTask -TaskName 'DWMBlurGlass_Extend' }
         $loaded = $null
         for ($i = 0; $i -lt 20 -and -not $loaded; $i++) {
             Start-Sleep 1
