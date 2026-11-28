@@ -91,7 +91,7 @@ switch ($To) {
 }
 '@
 
-# Frosted glass for the Win7 taskbar. explorer7's own colorization modes give only a tint on 25H2, but an
+# Frosted glass for the Win7 taskbar and Start menu. explorer7's own colorization modes give only a tint on 25H2, but an
 # acrylic accent set on Shell_TrayWnd from outside blurs properly (and OpenGlass tints it). Runs hidden for the
 # whole session and re-applies whenever the taskbar window is recreated (explorer restart).
 $script:TaskbarGlassScript = @'
@@ -110,10 +110,13 @@ public static class TB {
 }
 "@
 Add-Type $sig
-$last = [IntPtr]::Zero
+# Shell_TrayWnd = taskbar, DV2ControlHost = Win7 Start menu (created once, then shown/hidden)
+$last = @{}
 while ($true) {
-    $h = [TB]::FindWindow('Shell_TrayWnd', $null)
-    if ($h -ne [IntPtr]::Zero -and $h -ne $last) { Start-Sleep 2; [TB]::Apply($h, [uint32]'0x6BFCB874'); $last = $h }
+    foreach ($cls in 'Shell_TrayWnd', 'DV2ControlHost') {
+        $h = [TB]::FindWindow($cls, $null)
+        if ($h -ne [IntPtr]::Zero -and $h -ne $last[$cls]) { Start-Sleep 2; [TB]::Apply($h, [uint32]'0x6BFCB874'); $last[$cls] = $h }
+    }
     Start-Sleep 3
 }
 '@
