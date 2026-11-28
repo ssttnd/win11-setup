@@ -91,6 +91,33 @@ switch ($To) {
 }
 '@
 
+# Frosted glass for the Win7 taskbar. explorer7's own colorization modes give only a tint on 25H2, but an
+# acrylic accent set on Shell_TrayWnd from outside blurs properly (and OpenGlass tints it). Runs hidden for the
+# whole session and re-applies whenever the taskbar window is recreated (explorer restart).
+$script:TaskbarGlassScript = @'
+$sig = @"
+using System; using System.Runtime.InteropServices;
+public static class TB {
+  [StructLayout(LayoutKind.Sequential)] public struct AP { public int State; public int Flags; public uint Color; public int Anim; }
+  [StructLayout(LayoutKind.Sequential)] public struct WCA { public int Attrib; public IntPtr Data; public int Size; }
+  [DllImport("user32.dll")] public static extern IntPtr FindWindow(string c, string w);
+  [DllImport("user32.dll")] static extern int SetWindowCompositionAttribute(IntPtr h, ref WCA d);
+  public static void Apply(IntPtr h, uint color) {
+    var ap = new AP { State = 4, Flags = 2, Color = color };
+    int n = Marshal.SizeOf(ap); IntPtr p = Marshal.AllocHGlobal(n); Marshal.StructureToPtr(ap, p, false);
+    var d = new WCA { Attrib = 19, Data = p, Size = n }; SetWindowCompositionAttribute(h, ref d); Marshal.FreeHGlobal(p);
+  }
+}
+"@
+Add-Type $sig
+$last = [IntPtr]::Zero
+while ($true) {
+    $h = [TB]::FindWindow('Shell_TrayWnd', $null)
+    if ($h -ne [IntPtr]::Zero -and $h -ne $last) { Start-Sleep 2; [TB]::Apply($h, [uint32]'0x6BFCB874'); $last = $h }
+    Start-Sleep 3
+}
+'@
+
 # Marks a .lnk as "Run as administrator" (flag 0x20 in byte 0x15 of the shell link header).
 function Set-LnkRunAsAdmin([string]$Lnk) {
     $b = [IO.File]::ReadAllBytes($Lnk); $b[0x15] = $b[0x15] -bor 0x20; [IO.File]::WriteAllBytes($Lnk, $b)
@@ -204,7 +231,14 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
             New-Shortcut $lnk $ps "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$sw`" -To $($s.A)"
             Set-LnkRunAsAdmin $lnk
         }
+        $tg = Join-Path $dir 'Taskbar-Glass.ps1'
+        Set-Content $tg $script:TaskbarGlassScript -Encoding UTF8
         $user = (Get-CimInstance Win32_ComputerSystem).UserName
+        Register-ScheduledTask -TaskName 'Win7ify Taskbar Glass' -Force `
+            -Action (New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$tg`"") `
+            -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
+            -Principal (New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited) `
+            -Settings (New-ScheduledTaskSettingsSet -ExecutionTimeLimit ([TimeSpan]::Zero) -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew) | Out-Null
         Register-ScheduledTask -TaskName 'Win7ify Shell Watchdog' -Force `
             -Action (New-ScheduledTaskAction -Execute $ps -Argument "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$sw`" -To watchdog") `
             -Trigger (New-ScheduledTaskTrigger -AtLogOn -User $user) `
@@ -218,6 +252,8 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
         Restart-UserShell $exe
         if (Test-Win7Taskbar $exe 25) {
             Write-Ok 'Windows 7 taskbar and Start menu are running'
+            Start-ScheduledTask -TaskName 'Win7ify Taskbar Glass'
+            Write-Ok 'frosted glass on the taskbar'
         } else {
             Write-Warn2 'Windows 7 taskbar did not appear, switching back to the Windows 11 shell'
             $running = @(Get-Process explorer -ErrorAction SilentlyContinue | ForEach-Object { $_.Path })
@@ -232,6 +268,8 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
     }
     Undo = {
         Unregister-ScheduledTask -TaskName 'Win7ify Shell Watchdog' -Confirm:$false -ErrorAction SilentlyContinue
+        Stop-ScheduledTask -TaskName 'Win7ify Taskbar Glass' -ErrorAction SilentlyContinue
+        Unregister-ScheduledTask -TaskName 'Win7ify Taskbar Glass' -Confirm:$false -ErrorAction SilentlyContinue
         Undo-Module 'Shell'
         Restart-UserShell "$env:WINDIR\explorer.exe"
         Unregister-ScheduledTask -TaskName 'Win7ify RunAsUser' -Confirm:$false -ErrorAction SilentlyContinue
