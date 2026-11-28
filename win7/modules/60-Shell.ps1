@@ -160,7 +160,7 @@ function Test-Win7Taskbar([string]$Exe, [int]$Seconds) {
         Copy-Item $src $exe -Force
         foreach ($mui in "Windows\$lang\explorer.exe.mui", "Windows\System32\$lang\shell32.dll.mui") {
             $f = Get-Payload $mui 'x64'
-            if ($f) { Copy-Item $f (Join-Path $dir $lang) -Force } else { Write-Warn2 "missing in payload: $mui" }
+            if ($f) { Copy-Item $f (Join-Path $dir $lang) -Force } else { throw "missing in payload: $mui (Win7 explorer exits silently without it); re-run Extract" }
         }
         $patched = Set-PeImportNames $exe @{ 'SHLWAPI.dll' = 'wrp64.dll'; 'OLE32.dll' = 'wrp64.dll'; 'EXPLORERFRAME.dll' = 'wrp64.dll' }
         if (@($patched) -notcontains 'SHLWAPI.dll') { throw "import patch failed (patched: $($patched -join ', '))" }
