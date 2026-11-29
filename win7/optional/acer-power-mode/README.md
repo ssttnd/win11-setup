@@ -21,12 +21,18 @@ Lightweight replacement for the power-mode part of Acer Sense, written for the *
 | Balanced | on | 100% | 33 | Recommended |
 | Performance | on | 100% | 0 | Best performance |
 
-## Fans off in Silent
+## Fans off until it gets warm (all modes)
 
-The firmware stops the fans by itself when the temperature drops below about 40 °C. In Silent the app uses this: it keeps **35 °C** in the EC temperature registers `0x58` (CPU) and `0x59` (GPU), and the EC spins the fans down smoothly to 0 rpm. There are no start/stop clicks.
+The firmware stops the fans by itself when the temperature drops below about 40 °C. The app uses this in every mode: it keeps **35 °C** in the EC temperature registers `0x58` (CPU) and `0x59` (GPU), and the EC spins the fans down smoothly to 0 rpm. There are no start/stop clicks. Once the real temperature reaches the mode's limit, the EC cools with that mode's own curve:
+
+| Mode | Fans off up to | EC takes over at |
+|---|---|---|
+| Silent | 62 °C | 70 °C |
+| Balanced | 57 °C | 65 °C |
+| Performance | 52 °C | 60 °C |
 
 - The EC writes the real CPU temperature into `0x58` about every 5 s. The app catches that value and re-writes 35 °C within about 2 ms.
-- **Safety:** the app stops faking the temperature when the real temperature reaches **70 °C**, or when no fresh reading has arrived for 20 s. The EC then cools the laptop normally. Faking resumes once the real temperature is back at or below 62 °C.
+- **Safety:** the app stops faking the temperature at the mode's limit from the table above, or when no fresh reading has arrived for 20 s. The EC then cools the laptop normally. Faking resumes once the real temperature drops back to the "fans off" value.
 - EC access goes through [PawnIO](https://pawnio.eu) (signed open-source driver) with its `LpcACPIEC` module, which only allows ports `0x62` and `0x66`. `install.ps1` downloads both from GitHub and checks their SHA-256 hashes.
 - Without PawnIO everything else still works; Silent then only limits the CPU.
 

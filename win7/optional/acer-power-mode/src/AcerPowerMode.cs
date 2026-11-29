@@ -262,7 +262,7 @@ class App : ApplicationContext
         }
         catch (Exception ex) { Log("APGeEvent watch: " + ex.Message); }
         guard.Interval = 5000; guard.Tick += (s, e) => Enforce(); guard.Start();
-        FanGuard.Start(() => mode == Acer.Silent);
+        FanGuard.Start(() => mode);
     }
 
     void Next()
@@ -378,7 +378,14 @@ static class FanGuard
     const byte LEVEL = 0x55, CPU_T = 0x58, GPU_T = 0x59;
     public static volatile int Rpm = -1, Temp = -1;
     [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
-    public static void Start(Func<bool> silent)
+    // Пороги по режимам: до «resume» вентиляторы стоят, с «release» плата охлаждает по своей кривой режима.
+    static void Limits(int mode, out int release, out int resume)
+    {
+        if (mode == Acer.Performance) { release = 60; resume = 52; }
+        else if (mode == Acer.Balanced) { release = 65; resume = 57; }
+        else { release = 70; resume = 62; }
+    }
+    public static void Start(Func<int> currentMode)
     {
         var th = new Thread(() =>
         {
@@ -388,7 +395,7 @@ static class FanGuard
             // (0x58 CPU, 0x59 GPU) «35 °C» — плата плавно глушит вентилятор сама, без рывков.
             // Плата раз в ~5 с записывает туда настоящую температуру: ловим это значение и используем для защиты.
             // Защита: настоящая ≥ 70 °C или нет свежих данных > 20 с — перестаём подменять, плата видит реальную температуру.
-            const int FAKE = 35, HOT = 70, COOL = 62;
+            const int FAKE = 35;
             timeBeginPeriod(1);
             Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
             bool faking = false; int realCpu = 0, realGpu = 0;
@@ -397,11 +404,7 @@ static class FanGuard
             {
                 try
                 {
-                    if (!silent())
-                    {
-                        if (faking) { faking = false; App.Log("FanGuard: off (not Silent)"); }
-                        Thread.Sleep(500); continue;
-                    }
+                    int HOT, COOL; Limits(currentMode(), out HOT, out COOL);
                     int c = Ec.Read(CPU_T), g = Ec.Read(GPU_T);
                     if (c != FAKE) { realCpu = c; lastReal = sw.ElapsedMilliseconds; }
                     if (g != FAKE && g != 0) realGpu = g; else if (g == 0) realGpu = 0;
