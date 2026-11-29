@@ -58,8 +58,8 @@ static class Acer
         // Лимиты процессора Windows (одинаково от сети и от батареи):
         // Silent = без Turbo Boost + приоритет энергоэффективности -> меньше нагрев и шум
         string boost = m == Silent ? "0" : "2";
-        string epp = m == Silent ? "90" : m == Performance ? "0" : "33";
-        string max = m == Silent ? "50" : "100";
+        string epp = m == Silent ? "100" : m == Performance ? "0" : "33";
+        string max = m == Silent ? "30" : "100";
         foreach (var mode in new[] { "/setacvalueindex", "/setdcvalueindex" })
         {
             PowerCfg(mode + " SCHEME_CURRENT SUB_PROCESSOR PERFBOOSTMODE " + boost);

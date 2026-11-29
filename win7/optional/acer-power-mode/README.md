@@ -17,7 +17,7 @@ Lightweight replacement for the power-mode part of Acer Sense, written for the *
 
 | Mode | Turbo Boost | Max CPU | EPP | Power overlay |
 |---|---|---|---|---|
-| Silent | off | 50% | 90 | Best power efficiency |
+| Silent | off | 30% | 100 | Best power efficiency |
 | Balanced | on | 100% | 33 | Recommended |
 | Performance | on | 100% | 0 | Best performance |
 
