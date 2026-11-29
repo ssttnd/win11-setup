@@ -14,6 +14,10 @@
 - [x] Пуск с шаром, панель задач со стеклом, Проводник с меню, «Упорядочить» и панелью сведений (`60-StartAllBack`)
 - [x] Классический Блокнот (после удаления Store-версии)
 
+## Отдельные утилиты (под конкретное железо)
+
+- [x] **Режимы питания Acer** (`optional/acer-power-mode`): замена Acer Sense для Swift X 14. Fn+F переключает Silent/Balanced/Performance, OSD в стиле Win7, режим не зависит от батареи. Ставится через `Install.bat`, не входит в `Win7ify.ps1`.
+
 ## Сделано на ПК, но ещё не в скрипте
 
 - [ ] **Иконки Win7**: Windhawk 1.7.3 + мод `icon-resource-redirect` 1.3 (dll `icon-resource-redirect_1.3_127393.dll`). Настройки в `HKLM\SOFTWARE\Windhawk\Engine\Mods\icon-resource-redirect\Settings`: `redirectionResourcePaths[0..5].original` = `%SystemRoot%\System32\<dll>`, `.redirect` = `C:\Program Files\Win7ify\Icons\<dll>` для imageres, shell32, imagesp1, zipfldr, ddores, wmploc. Применяется `ie4uinit -show` (от пользователя) + перезапуск Проводника. Мод ставился через окно Windhawk: автоматизировать (копирование готовой dll + эти ключи). Подробности в `PC-TEST-NOTES.md`.
