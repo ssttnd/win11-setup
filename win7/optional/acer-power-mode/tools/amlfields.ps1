@@ -1,5 +1,5 @@
 # Minimal AML scanner: OperationRegions + Field layouts that contain fan-related names.
-param([string]$Path = 'C:\Users\qqstee\Win7Tools\ec\dsdt.aml')
+param([string]$Path = (Join-Path $PWD 'dsdt.aml'))
 $b = [IO.File]::ReadAllBytes($Path)
 function PkgLen([int]$i) {
     $lead = $b[$i]; $n = ($lead -shr 6) -band 3
