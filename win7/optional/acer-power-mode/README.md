@@ -21,6 +21,22 @@ Lightweight replacement for the power-mode part of Acer Sense, written for the *
 | Balanced | on | 100% | 33 | Recommended |
 | Performance | on | 100% | 0 | Best performance |
 
+## Fans off in Silent
+
+The firmware stops the fans by itself when the temperature drops below about 40 °C. In Silent the app uses this: it keeps **35 °C** in the EC temperature registers `0x58` (CPU) and `0x59` (GPU), and the EC spins the fans down smoothly to 0 rpm. There are no start/stop clicks.
+
+- The EC writes the real CPU temperature into `0x58` about every 5 s. The app catches that value and re-writes 35 °C within about 2 ms.
+- **Safety:** the app stops faking the temperature when the real temperature reaches **70 °C**, or when no fresh reading has arrived for 20 s. The EC then cools the laptop normally. Faking resumes once the real temperature is back at or below 62 °C.
+- EC access goes through [PawnIO](https://pawnio.eu) (signed open-source driver) with its `LpcACPIEC` module, which only allows ports `0x62` and `0x66`. `install.ps1` downloads both from GitHub and checks their SHA-256 hashes.
+- Without PawnIO everything else still works; Silent then only limits the CPU.
+
+Things that did **not** work on this model:
+- Acer gaming WMI fan calls (`SetGamingFanBehavior` and `SetGamingFanSpeed`) return status 1.
+- Fan curve select `0x54` accepts 0–15, but none of the values is quieter than Silent.
+- Forcing the fan level `0x55` to 0 makes the fan click: the EC pulses the motor about once a second, however fast the level is reset.
+
+EC map from the DSDT: EC RAM is memory-mapped at `0xFE800500`. `0x54` is the fan curve (Silent 1, Balanced 0, Performance 2), `0x55` the fan level, `0x58`/`0x59` the CPU/GPU temperature, and `0x5C`–`0x5D` the CPU fan rpm (big-endian). `tools/EcTool.cs` (dump/read/write/scan/hunt) and `tools/amlfields.ps1` (parses EC fields out of a DSDT) are the research tools that found this.
+
 ## Fn+F details
 
 On this laptop Fn+F sends `VK_BROWSER_REFRESH` (0xA8) with scan code `E0 67`, in a burst of about 4 presses. It does not raise any WMI event. A low-level keyboard hook on its own thread catches it and debounces it to one press per 350 ms.

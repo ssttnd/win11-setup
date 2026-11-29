@@ -262,6 +262,7 @@ class App : ApplicationContext
         }
         catch (Exception ex) { Log("APGeEvent watch: " + ex.Message); }
         guard.Interval = 5000; guard.Tick += (s, e) => Enforce(); guard.Start();
+        FanGuard.Start(() => mode == Acer.Silent);
     }
 
     void Next()
@@ -304,6 +305,128 @@ class App : ApplicationContext
     bool fwOk;
     void ReapplyAll() { int m = mode; Work(() => { try { Acer.Set(m); } catch { } Acer.WindowsOverlay(m); }); }
     public static void Log(string s) { try { File.AppendAllText(LogFile, DateTime.Now.ToString("s") + " " + s + Environment.NewLine); } catch { } }
+}
+
+// ---- Прямой доступ к контроллеру платы (EC) через PawnIO + модуль LpcACPIEC ----
+static class Pawn
+{
+    [DllImport("PawnIOLib.dll")] public static extern int pawnio_open(out IntPtr h);
+    [DllImport("PawnIOLib.dll")] public static extern int pawnio_load(IntPtr h, byte[] blob, UIntPtr size);
+    [DllImport("PawnIOLib.dll")] public static extern int pawnio_execute(IntPtr h, [MarshalAs(UnmanagedType.LPStr)] string name, ulong[] inp, UIntPtr inSize, ulong[] outp, UIntPtr outSize, out UIntPtr ret);
+    [DllImport("kernel32.dll", CharSet = CharSet.Unicode)] public static extern bool SetDllDirectory(string p);
+}
+
+static class Ec
+{
+    static IntPtr h; static Mutex mx;
+    public static bool Open()
+    {
+        try
+        {
+            string module = Path.Combine(AppDomain.CurrentDomain.BaseDirectory, "LpcACPIEC.bin");
+            if (!File.Exists(module) || !File.Exists(@"C:\Program Files\PawnIO\PawnIOLib.dll")) return false;
+            Pawn.SetDllDirectory(@"C:\Program Files\PawnIO");
+            if (Pawn.pawnio_open(out h) < 0) return false;
+            var blob = File.ReadAllBytes(module);
+            if (Pawn.pawnio_load(h, blob, (UIntPtr)blob.Length) < 0) return false;
+            bool c; mx = new Mutex(false, @"Global\Access_EC", out c);
+            return true;
+        }
+        catch (Exception ex) { App.Log("EC open: " + ex.Message); return false; }
+    }
+    static byte In(ushort port)
+    {
+        var o = new ulong[1]; UIntPtr r;
+        if (Pawn.pawnio_execute(h, "ioctl_pio_read", new ulong[] { port }, (UIntPtr)1, o, (UIntPtr)1, out r) < 0) throw new Exception("pio_read");
+        return (byte)o[0];
+    }
+    static void Out(ushort port, byte v)
+    {
+        UIntPtr r;
+        if (Pawn.pawnio_execute(h, "ioctl_pio_write", new ulong[] { port, v }, (UIntPtr)2, new ulong[1], (UIntPtr)0, out r) < 0) throw new Exception("pio_write");
+    }
+    static void Ibf() { for (int i = 0; i < 10000; i++) { if ((In(0x66) & 2) == 0) return; Thread.SpinWait(200); } throw new Exception("IBF timeout"); }
+    static void Obf() { for (int i = 0; i < 10000; i++) { if ((In(0x66) & 1) != 0) return; Thread.SpinWait(200); } throw new Exception("OBF timeout"); }
+    public static byte Read(byte a)
+    {
+        for (int t = 0; ; t++)
+        {
+            mx.WaitOne(2000);
+            try { while ((In(0x66) & 1) != 0) In(0x62); Ibf(); Out(0x66, 0x80); Ibf(); Out(0x62, a); Obf(); return In(0x62); }
+            catch { if (t >= 9) throw; }
+            finally { mx.ReleaseMutex(); }
+            Thread.Sleep(15);
+        }
+    }
+    public static void Write(byte a, byte v)
+    {
+        for (int t = 0; ; t++)
+        {
+            mx.WaitOne(2000);
+            try { Ibf(); Out(0x66, 0x81); Ibf(); Out(0x62, a); Ibf(); Out(0x62, v); Ibf(); return; }
+            catch { if (t >= 9) throw; }
+            finally { mx.ReleaseMutex(); }
+            Thread.Sleep(15);
+        }
+    }
+}
+
+// «Тихий вентилятор» для Silent: держит уровень вентилятора (EC 0x55) на 0/1, пока не жарко.
+// 0x58 = температура CPU, 0x59 = GPU. Выше 75 °C управление полностью возвращается плате.
+static class FanGuard
+{
+    const byte LEVEL = 0x55, CPU_T = 0x58, GPU_T = 0x59;
+    public static volatile int Rpm = -1, Temp = -1;
+    [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
+    public static void Start(Func<bool> silent)
+    {
+        var th = new Thread(() =>
+        {
+            if (!Ec.Open()) { App.Log("FanGuard: EC недоступен (PawnIO не установлен)"); return; }
+            App.Log("FanGuard: started");
+            // Прошивка сама останавливает вентилятор ниже ~40 °C. В Silent держим в регистрах температуры
+            // (0x58 CPU, 0x59 GPU) «35 °C» — плата плавно глушит вентилятор сама, без рывков.
+            // Плата раз в ~5 с записывает туда настоящую температуру: ловим это значение и используем для защиты.
+            // Защита: настоящая ≥ 70 °C или нет свежих данных > 20 с — перестаём подменять, плата видит реальную температуру.
+            const int FAKE = 35, HOT = 70, COOL = 62;
+            timeBeginPeriod(1);
+            Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
+            bool faking = false; int realCpu = 0, realGpu = 0;
+            var sw = System.Diagnostics.Stopwatch.StartNew(); long lastReal = 0, nextStat = 60000;
+            while (true)
+            {
+                try
+                {
+                    if (!silent())
+                    {
+                        if (faking) { faking = false; App.Log("FanGuard: off (not Silent)"); }
+                        Thread.Sleep(500); continue;
+                    }
+                    int c = Ec.Read(CPU_T), g = Ec.Read(GPU_T);
+                    if (c != FAKE) { realCpu = c; lastReal = sw.ElapsedMilliseconds; }
+                    if (g != FAKE && g != 0) realGpu = g; else if (g == 0) realGpu = 0;
+                    Temp = Math.Max(realCpu, realGpu);
+                    bool stale = sw.ElapsedMilliseconds - lastReal > 20000;
+                    if (faking && (Temp >= HOT || stale)) { faking = false; App.Log("FanGuard: release, real temp " + Temp + (stale ? " (no fresh data)" : "")); }
+                    else if (!faking && Temp > 0 && Temp <= COOL && !stale) { faking = true; App.Log("FanGuard: fan off, real temp " + Temp); }
+                    if (faking)
+                    {
+                        if (c != FAKE) Ec.Write(CPU_T, FAKE);
+                        if (g > FAKE) Ec.Write(GPU_T, FAKE);
+                    }
+                    if (sw.ElapsedMilliseconds >= nextStat)
+                    {
+                        nextStat = sw.ElapsedMilliseconds + 60000;
+                        Rpm = Ec.Read(0x5C) * 256 + Ec.Read(0x5D);
+                        App.Log("FanGuard: " + (faking ? "fan off" : "board") + ", rpm " + Rpm + ", real cpu " + realCpu + ", gpu " + realGpu);
+                    }
+                }
+                catch (Exception ex) { App.Log("FanGuard: " + ex.Message); faking = false; Thread.Sleep(1000); }
+                Thread.Sleep(2);
+            }
+        });
+        th.IsBackground = true; th.Start();
+    }
 }
 
 static class Hook

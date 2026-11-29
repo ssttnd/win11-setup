@@ -20,13 +20,39 @@ for ($k = 1; $k -le 3 -and -not $copied; $k++) {
 }
 Write-Host "$dst  exists=$(Test-Path $dst)"; "copied=$(Test-Path $dst)" | Add-Content $log
 
+Step 'Драйвер PawnIO и модуль контроллера (для бесшумного Silent)'
+$pawnSetupUrl = 'https://github.com/namazso/PawnIO.Setup/releases/download/2.2.0/PawnIO_setup.exe'
+$pawnSetupSha = '1F519A22E47187F70A1379A48CA604981C4FCF694F4E65B734AAA74A9FBA3032'
+$modUrl = 'https://github.com/namazso/PawnIO.Modules/releases/download/0.2.12/release_0_2_12.zip'
+$modSha = '09698897CE19B92F1043A2E322CFCF0B1FE823E0B576971B178A65244FB0AF9D'
+$tmp = Join-Path $env:TEMP 'acer-power-mode'; New-Item -ItemType Directory -Force $tmp | Out-Null
+function Get-Verified($url, $sha, $file) {
+    if (-not (Test-Path $file) -or (Get-FileHash $file -Algorithm SHA256).Hash -ne $sha) { Invoke-WebRequest $url -OutFile $file -UseBasicParsing }
+    if ((Get-FileHash $file -Algorithm SHA256).Hash -ne $sha) { throw "SHA256 mismatch: $file" }
+}
+try {
+    if (-not (Test-Path 'C:\Program Files\PawnIO\PawnIOLib.dll')) {
+        Get-Verified $pawnSetupUrl $pawnSetupSha "$tmp\PawnIO_setup.exe"
+        Write-Host 'Открываю установщик PawnIO, нажмите Install'
+        Start-Process "$tmp\PawnIO_setup.exe" -Wait
+    }
+    Get-Verified $modUrl $modSha "$tmp\modules.zip"
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [IO.Compression.ZipFile]::OpenRead("$tmp\modules.zip")
+    try { [IO.Compression.ZipFileExtensions]::ExtractToFile(($zip.Entries | Where-Object Name -eq 'LpcACPIEC.bin'), "$dstDir\LpcACPIEC.bin", $true) } finally { $zip.Dispose() }
+    Write-Host 'PawnIO и LpcACPIEC.bin на месте'; 'pawnio ok' | Add-Content $log
+} catch {
+    Write-Host "PawnIO не установлен ($($_.Exception.Message)): режимы работают, но Silent без остановки вентиляторов" -ForegroundColor Yellow
+    "pawnio error: $($_.Exception.Message)" | Add-Content $log
+}
+
 Step '2/4 Самопроверка: ставлю каждый режим и читаю обратно (вентиляторы могут менять звук)'
 $t = "$env:TEMP\acer-test.txt"; Remove-Item $t -ErrorAction SilentlyContinue
 $p = Start-Process $dst -ArgumentList '--test', "`"$t`"" -PassThru -Wait
 $res = if (Test-Path $t) { Get-Content $t } else { 'no output' }
 $res | ForEach-Object { Write-Host "   $_" }; $res | Add-Content $log -Encoding UTF8
 "exit=$($p.ExitCode)" | Add-Content $log
-if ($p.ExitCode -ne 0) { Write-Host "`nВнимание: режимы читаются не так, как ожидалось. Всё равно ставлю, Claude разберётся по логу." -ForegroundColor Yellow }
+if ($p.ExitCode -ne 0) { Write-Host "`nВнимание: режимы читаются не так, как ожидалось. Всё равно ставлю, подробности в логе." -ForegroundColor Yellow }
 
 Step '3/4 Добавляю автозапуск при входе (с правами администратора, без окна UAC)'
 $user = "$env:USERDOMAIN\$env:USERNAME"
