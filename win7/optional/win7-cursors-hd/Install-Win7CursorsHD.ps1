@@ -38,6 +38,7 @@
 #>
 param(
     [string] $Win7Source,
+    [switch] $Crisp,
     [switch] $Restore
 )
 
@@ -341,6 +342,22 @@ public static class Win7Cursors {
         return WriteAni(ani);
     }
 
+    // Adds sizes to a static cursor by resampling its 48 px image (keeps the Win7 line weight).
+    public static byte[] UpscaleCur(byte[] curBytes, int[] sizes) {
+        var imgs = ReadCur(curBytes, 0);
+        var f48 = Pick(imgs, 48);
+        if (f48 == null) throw new InvalidDataException("No 48 px image");
+        var outImgs = new List<CurImage>();
+        foreach (var im in imgs) if (im.Size <= 48) outImgs.Add(im);
+        foreach (int n in sizes) {
+            double s = n / 48.0;
+            outImgs.Add(new CurImage { Size = n, HotX = (int)Math.Round(f48.HotX * s),
+                                       HotY = (int)Math.Round(f48.HotY * s), Bmp = Resample(f48.Bmp, n, s) });
+        }
+        outImgs.Sort((x, y) => y.Size.CompareTo(x.Size));
+        return WriteCur(outImgs);
+    }
+
     public static int MaxSize(string path) {
         var b = File.ReadAllBytes(path);
         List<CurImage> imgs;
@@ -414,24 +431,34 @@ Write-Host "Windows 7 animated cursors:   $Win7Source"
 
 New-Item -ItemType Directory -Force $outDir, $srcCopy | Out-Null
 if ((Resolve-Path $Win7Source).Path -ne (Resolve-Path $srcCopy).Path) {
-    foreach ($f in 'aero_working.ani', 'aero_busy.ani', 'aero_arrow.cur') {
-        Copy-Item (Join-Path $Win7Source $f) (Join-Path $srcCopy $f) -Force
+    foreach ($f in $roles.Values) {
+        $p = if ($f) { Join-Path $Win7Source $f }
+        if ($p -and (Test-Path $p) -and [Win7Cursors]::MaxSize($p) -le 48) { Copy-Item $p (Join-Path $srcCopy $f) -Force }
     }
 }
 
 # --- build -------------------------------------------------------------------
-
-# Static cursors: genuine Aero artwork with native 32-128 px images.
-foreach ($f in $roles.Values) {
-    if ($f -and $f -notlike '*.ani') { Copy-Item (Join-Path $hdDir $f) (Join-Path $outDir $f) -Force }
-}
 
 # 64 px = 200 %, 96 px = 300 %. user32 refuses animated cursors with 128 px frames.
 $sizes    = [int[]](64, 96)
 $arrow7   = [Win7Cursors]::Pick([Win7Cursors]::ReadCur([IO.File]::ReadAllBytes((Join-Path $srcCopy 'aero_arrow.cur')), 0), 48)
 $arrowsHD = [Win7Cursors]::ReadCur([IO.File]::ReadAllBytes((Join-Path $hdDir 'aero_arrow.cur')), 0)
 
-$working = [Win7Cursors]::Upscale([IO.File]::ReadAllBytes((Join-Path $srcCopy 'aero_working.ani')), $sizes, $arrow7, $arrowsHD)
+foreach ($f in $roles.Values) {
+    if (-not $f -or $f -like '*.ani') { continue }
+    $w7 = Join-Path $srcCopy $f
+    if (-not $Crisp -and (Test-Path $w7)) {
+        # Default: Windows 7 look - its 48 px image resampled, so the black outline keeps
+        # the Windows 7 thickness (the Windows 10 HD artwork has a thinner outline).
+        [IO.File]::WriteAllBytes((Join-Path $outDir $f), [Win7Cursors]::UpscaleCur([IO.File]::ReadAllBytes($w7), $sizes))
+    } else {
+        Copy-Item (Join-Path $hdDir $f) (Join-Path $outDir $f) -Force
+    }
+}
+
+# The arrow in the animated frames is replaced by the scheme's own arrow, so both match.
+$arrowsOut = [Win7Cursors]::ReadCur([IO.File]::ReadAllBytes((Join-Path $outDir 'aero_arrow.cur')), 0)
+$working = [Win7Cursors]::Upscale([IO.File]::ReadAllBytes((Join-Path $srcCopy 'aero_working.ani')), $sizes, $arrow7, $arrowsOut)
 [IO.File]::WriteAllBytes((Join-Path $outDir 'aero_working.ani'), $working)
 $busy = [Win7Cursors]::Upscale([IO.File]::ReadAllBytes((Join-Path $srcCopy 'aero_busy.ani')), $sizes, $arrow7, $null)
 [IO.File]::WriteAllBytes((Join-Path $outDir 'aero_busy.ani'), $busy)
