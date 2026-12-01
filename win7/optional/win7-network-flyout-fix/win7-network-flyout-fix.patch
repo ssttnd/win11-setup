@@ -1,5 +1,5 @@
 diff --git a/win7-network-flyout-recreation.wh.cpp b/win7-network-flyout-recreation.wh.cpp
-index f9e4b76..b7e6726 100644
+index f9e4b76..4066d61 100644
 --- a/win7-network-flyout-recreation.wh.cpp
 +++ b/win7-network-flyout-recreation.wh.cpp
 @@ -1,14 +1,14 @@
@@ -11,7 +11,7 @@ index f9e4b76..b7e6726 100644
 +// @id             win7-network-flyout-recreation-fix
 +// @name           Windows 7 Network Flyout Recreation (HiDPI + flicker fix + Enterprise)
 +// @description    Local fork of babamohammed's 5.2.0: DPI-scaled "Connected"/"Connecting" labels, no flicker when clicking networks/buttons, username/password login for WPA2-Enterprise (PEAP-MSCHAPv2) networks, and crisp genuine Win7 icons (refresh, Home/Public/Work) at high DPI
-+// @version        5.2.0-fix3
++// @version        5.2.0-fix4
  // @author         babamohammed
  // @github         https://github.com/babamohammed2022
  // @include        explorer.exe
@@ -965,3 +965,78 @@ index f9e4b76..b7e6726 100644
                          DrawTextW(hdc, transitionText, -1, &rcTransition,
                                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                      }
+@@ -11786,8 +12306,64 @@ static void EnsurePrivacyTextHookInstalled(bool applyNow = true) {
+ // requested by DirectUI (e.g. on a DPI change) without a fresh SetXML pass.
+ static void PrimeNetworkCategoryForNetCenterHost();
+ 
++// fix4: Classic 7 setups replace netcenter.dll with a Windows 7 build (6.1).
++// Its DirectUI markup lays the mini-map / profile icons out in DPI-scaled
++// "rp" boxes but requests the icons themselves at fixed 96-DPI pixel sizes
++// (32, 48, ...), so at 200% they render at half size. Scale such requests by
++// the system DPI. Only for icons loaded from that Windows 7 netcenter.dll
++// itself and only for the standard unscaled sizes, so nothing else changes.
++static int Win7NetCenterIconScalePct() {
++    static int cached = -1;
++    if (cached >= 0) return cached;
++    int pct = 100;
++    if (IsWin7SystemDll(L"netcenter.dll")) {
++        HDC hdc = GetDC(NULL);
++        int dpi = hdc ? GetDeviceCaps(hdc, LOGPIXELSY) : 96;
++        if (hdc) ReleaseDC(NULL, hdc);
++        if (dpi > 96) pct = MulDiv(dpi, 100, 96);
++    }
++    cached = pct;
++    return cached;
++}
++
++// TRUE when `addr` lies inside the loaded netcenter.dll image (i.e. the
++// LoadImageW call was made by netcenter's own code, e.g. for the active-
++// network profile icons it pulls from pnidui.dll / netshell.dll).
++static bool AddressInNetCenter(void* addr) {
++    HMODULE hMod = NULL;
++    if (!addr || !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS |
++                                     GET_MODULE_HANDLE_EX_FLAG_UNCHANGED_REFCOUNT,
++                                     (LPCWSTR)addr, &hMod))
++        return false;
++    return IsNetCenter(hMod);
++}
++
++// Only the mini-map artwork is requested at hard-coded 96-DPI sizes (32px
++// node icons, 16px warning / X glyphs). Everything else on the page (e.g. the
++// 24rp "Change your networking settings" task icons, which arrive as 48px at
++// 200%) is already DPI-scaled by DirectUI and must be left alone - scaling
++// those too doubled them. Both go through the same DirectUI code path, so the
++// mini-map icons are recognised by their netcenter.dll resource IDs.
++static bool IsWin7NetCenterMiniMapIcon(LPCWSTR name, int size) {
++    if (!IS_INTRESOURCE(name) || (size != 16 && size != 32)) return false;
++    switch ((int)(UINT_PTR)name) {
++        case 1: case 2: case 6: case 7: case 8: case 11:   // computer / network / globe nodes
++        case 504: case 505: case 506:                     // gray globe, red X, warning
++            return true;
++    }
++    return false;
++}
++
+ static HANDLE WINAPI LoadImageW_Hook(HINSTANCE hInst, LPCWSTR name, UINT type,
+                                      int width, int height, UINT flags) {
++    if (type == IMAGE_ICON && hInst && width > 0 && width == height &&
++        IsWin7NetCenterMiniMapIcon(name, width) && IsNetCenter(hInst)) {
++        int pct = Win7NetCenterIconScalePct();
++        if (pct > 100) {
++            width  = MulDiv(width,  pct, 100);
++            height = MulDiv(height, pct, 100);
++        }
++    }
+     if (type == IMAGE_ICON && hInst && name) {
+         // DirectUI normally passes MAKEINTRESOURCE, but accept the equivalent
+         // numeric string as well for builds that preserve the parsed token.
+@@ -12274,8 +12850,7 @@ static bool HookAll() {
+             LoadImageW, LoadImageW_Hook, &LoadImageW_Orig);
+         if (!g_iconHookInstalled)
+             Wh_Log(L"Network Center links: custom icon hook unavailable; using Windows icons");
+-    }
+-    // DrawTextW_Hook's fast path (a null check plus two pointer compares
++    }    // DrawTextW_Hook's fast path (a null check plus two pointer compares
+     // against g_netcenterBase/g_netcenterEnd) costs essentially nothing, so
+     // when privacy mode is already on at load time there's no reason to
+     // defer installing it until SetXMLFromResource_Hook first observes
