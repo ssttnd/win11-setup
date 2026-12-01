@@ -40,3 +40,7 @@ Set-ExecutionPolicy -Scope Process Bypass
 Статус, нерешённое и грабли 25H2: [TODO.md](TODO.md). Модуль с настоящим explorer.exe из Win7 (explorer7) лежит в `optional/`: на 25H2 у него белый Пуск и область уведомлений.
 
 Файлы Windows 7 берутся из твоего ISO во время запуска, в репозитории их нет. Скрипт не трогает Защитник и сам исключения не добавляет.
+
+### Рамки сторонних приложений
+
+См. [системная рамка ChatGPT и Telegram](optional/chatgpt-system-frame/README.md).
