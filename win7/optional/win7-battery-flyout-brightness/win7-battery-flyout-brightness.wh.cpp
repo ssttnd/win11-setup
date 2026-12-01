@@ -2,7 +2,7 @@
 // @id              win7-battery-flyout-brightness
 // @name            Win7 Battery Flyout Brightness
 // @description     Adds a Windows 7 style "Screen brightness" slider and an "Enable adaptive brightness" checkbox to the legacy battery flyout
-// @version         1.1.0
+// @version         1.2.0
 // @author          ssttnd
 // @github          https://github.com/ssttnd
 // @include         explorer.exe
@@ -112,6 +112,7 @@ static ULONG_PTR g_gdiplusToken;
 
 static const WCHAR kSpacerId[] = L"w7brightness";
 static const WCHAR kPanelClass[] = L"Win7BatteryFlyoutBrightnessPanel";
+static const WCHAR kHeaderClass[] = L"Win7BatteryFlyoutHeader";
 static const WCHAR kRootProp[] = L"Win7BatteryFlyoutBrightness.Root";
 static void* EnsureSpacer(void* root);
 
@@ -184,6 +185,57 @@ static HRESULT WINAPI SetVisible_hook(void* pThis, bool visible) {
     return pSetVisible_orig(pThis, visible);
 }
 
+static HRESULT(WINAPI* pSetContentString)(void* pThis, LPCWSTR s);
+
+// While charging: "39%, 3h 15m remaining" (time until full) instead of stobject's text.
+static bool GetChargingText(WCHAR* buf, size_t cch) {
+    SYSTEM_POWER_STATUS sps = {};
+    if (!GetSystemPowerStatus(&sps) || sps.BatteryFlag == 255 || !(sps.BatteryFlag & 8)) return false;
+    SYSTEM_BATTERY_STATE bs = {};
+    if (CallNtPowerInformation(SystemBatteryState, nullptr, 0, &bs, sizeof(bs)) != 0) return false;
+    long rate = (long)bs.Rate;   // mW, > 0 while charging
+    if (!bs.Charging || rate <= 0 || bs.MaxCapacity <= bs.RemainingCapacity) return false;
+    DWORD minutes = (DWORD)((double)(bs.MaxCapacity - bs.RemainingCapacity) * 60.0 / rate + 0.5);
+    if (minutes == 0 || minutes > 24 * 60) return false;
+    if (minutes >= 60)
+        swprintf_s(buf, cch, L"%u%%, %uh %um remaining", sps.BatteryLifePercent, minutes / 60, minutes % 60);
+    else
+        swprintf_s(buf, cch, L"%u%%, %um remaining", sps.BatteryLifePercent, minutes);
+    return true;
+}
+
+// Battery header ("Battery remaining" + "NN% remaining") drawn by the mod, Action
+// Center style. stobject's text is captured here; its own element is kept out of layout.
+static WCHAR g_statusText[160];
+static HWND g_hHeader;
+static void* g_headEl;   // DirectUI element reserving the header area
+
+static LPCWSTR GetHeaderTitle() {
+    SYSTEM_POWER_STATUS sps = {};
+    GetSystemPowerStatus(&sps);
+    if (sps.BatteryFlag != 255 && (sps.BatteryFlag & 8)) return L"Charging";
+    if (sps.ACLineStatus == 1 && sps.BatteryLifePercent >= 100) return L"Fully charged";
+    return L"Battery remaining";
+}
+
+static HRESULT(WINAPI* pSetContentString_orig)(void* pThis, LPCWSTR s);
+static HRESULT WINAPI SetContentString_hook(void* pThis, LPCWSTR s) {
+    if (pGetID && pStrToID && pGetID(pThis) == pStrToID(L"BatteryDescription")) {
+        WCHAR buf[128];
+        if (GetChargingText(buf, ARRAYSIZE(buf))) s = buf;
+        if (s) wcsncpy_s(g_statusText, s, _TRUNCATE);
+        if (g_hHeader) InvalidateRect(g_hHeader, nullptr, FALSE);
+    }
+    return pSetContentString_orig(pThis, s);
+}
+
+static void UpdateBatteryHeader(void* root) {
+    if (!root || !pFindDescendent) return;
+    void* h = pFindDescendent(root, pStrToID(L"w7batthead"));
+    if (h) g_headEl = h;
+    if (g_hHeader) InvalidateRect(g_hHeader, nullptr, FALSE);
+}
+
 static void HideStockElements(void* root) {
     if (!root || !pFindDescendent || !pSetVisible_orig) return;
     const WCHAR* ids[] = {L"warningmsg", L"adjustscreenbrightness"};
@@ -203,16 +255,18 @@ static void HideStockElements(void* root) {
 static DuiSetXMLFromResource_t pSetXMLFromResource_orig;
 static DuiCreateElement_t pCreateElement_orig;
 
-// Spacer rectangle in DirectUIHWND client coordinates.
-static bool GetSpacerRect(RECT* rc) {
-    if (!g_spacer || !pGetLocation || !pGetExtent || !pGetParent || !pValueRelease) {
+// Element rectangle in DirectUIHWND client coordinates.
+static bool GetElementRect(void* el, RECT* rc);
+static bool GetSpacerRect(RECT* rc) { return GetElementRect(g_spacer, rc); }
+static bool GetElementRect(void* el, RECT* rc) {
+    if (!el || !pGetLocation || !pGetExtent || !pGetParent || !pValueRelease) {
         return false;
     }
-    if (pGetVisible && !pGetVisible(g_spacer)) {
+    if (pGetVisible && !pGetVisible(el)) {
         return false;
     }
     void* v = nullptr;
-    const SIZE* ext = pGetExtent(g_spacer, &v);
+    const SIZE* ext = pGetExtent(el, &v);
     SIZE size = ext ? *ext : SIZE{};
     if (v) pValueRelease(v);
     if (size.cx <= 0 || size.cy <= 0) {
@@ -220,7 +274,7 @@ static bool GetSpacerRect(RECT* rc) {
     }
     POINT pt = {};
     int depth = 0;
-    for (void* e = g_spacer; e && depth < 64; e = pGetParent(e), depth++) {
+    for (void* e = el; e && depth < 64; e = pGetParent(e), depth++) {
         v = nullptr;
         const POINT* loc = pGetLocation(e, &v);
         if (loc) {
@@ -340,7 +394,8 @@ static PanelLayout ComputeLayout(HFONT font, int dpi, int width) {
     l.tickTop = y + l.thumbH + Scale(1, dpi);
 
     // Slider row is indented under the label like the plan radio buttons (16rp + 5rp).
-    const int rowX = padX + Scale(5, dpi);
+    // Everything lines up with the left edge of the label text.
+    const int rowX = padX;
     const int sunBox = Scale(16, dpi);
     const int sunGap = Scale(4, dpi);
     l.sunDim = {rowX, l.trackCy - sunBox / 2, rowX + sunBox, l.trackCy - sunBox / 2 + sunBox};
@@ -520,6 +575,8 @@ struct AlsState {
     ISensorManager* mgr = nullptr;
     ISensor* sensor = nullptr;
     double smoothLux = -1;
+    double hist[5] = {};
+    int count = 0;
     DWORD lastTry = 0;
 
     bool Open() {
@@ -573,7 +630,8 @@ struct AlsState {
 // Brightness for an ambient light level. The sensor sits behind the bezel glass and
 // reads low (~35 lux in a lit room), so the curve is shifted up accordingly.
 static int BrightnessForLux(double lux) {
-    double b = 25.0 + 30.0 * log10(lux + 1.0);
+    // ~3 lux -> 58 %, 15 -> 76 %, 35 -> 87 %, 100+ -> 100 %
+    double b = 40.0 + 30.0 * log10(lux + 1.0);
     return b < 10 ? 10 : b > 100 ? 100 : (int)(b + 0.5);
 }
 
@@ -599,12 +657,28 @@ static ULONG CALLBACK PowerSettingCallback(PVOID, ULONG type, PVOID) {
 }
 
 static void AdaptiveTick(WmiState& wmi, AlsState& als) {
+    // With an overlay power scheme active Windows doesn't always notify about the
+    // base-scheme value, so while on, re-check it every few ticks (cheap, only when on).
+    static int tick = 0;
+    if (g_adaptiveOn == 1 && ++tick % 4 == 0) g_adaptiveOn = ReadAdaptiveBrightness() == 1 ? 1 : 0;
     if (g_adaptiveOn != 1) {
         als.smoothLux = -1;
+        als.count = 0;
         return;
     }
-    double lux = als.Read();    if (lux < 0) return;
-    als.smoothLux = als.smoothLux < 0 ? lux : als.smoothLux * 0.7 + lux * 0.3;
+    double lux = als.Read();
+    if (lux < 0) return;
+    // Median of the last 5 readings drops the sensor's single-sample spikes, then a slow
+    // average; nothing is changed until 3 readings are in (no jump right after enabling).
+    als.hist[als.count % 5] = lux;
+    als.count++;
+    int n = als.count < 5 ? als.count : 5;
+    double sorted[5];
+    for (int i = 0; i < n; i++) sorted[i] = als.hist[i];
+    std::sort(sorted, sorted + n);
+    double med = sorted[n / 2];
+    als.smoothLux = als.smoothLux < 0 ? med : als.smoothLux * 0.75 + med * 0.25;
+    if (als.count < 3) return;
     int target = BrightnessForLux(als.smoothLux);
     int cur = g_cachedBrightness;
     if (cur < 0) {
@@ -733,6 +807,8 @@ static bool WriteAdaptiveBrightness(bool enable) {
             nullptr, scheme, &kGuidVideoSubgroup, &kGuidVideoBrightness, (DWORD)cur);
     }
     DWORD e3 = PowerSetActiveScheme(nullptr, scheme);
+    g_adaptiveOn = enable ? 1 : 0;   // don't rely on the notification
+    if (g_hWorkerEvent) SetEvent(g_hWorkerEvent);
     LocalFree(scheme);
     if (enable) StartSensorServices();
     Wh_Log(L"adaptive brightness -> %d (ac=%u dc=%u apply=%u)", enable, e1, e2, e3);
@@ -962,6 +1038,7 @@ static void PanelRefresh(HWND hwnd, Panel* p) {
     if (cached >= 0 && !p->dragging) p->brightness = cached;
     p->brightnessOk = g_brightnessSupported;
     p->adaptive = ReadAdaptiveBrightness();
+    g_adaptiveOn = p->adaptive == 1 ? 1 : 0;
     if (p->adaptive == 1) StartSensorServices();
     InvalidateRect(hwnd, nullptr, FALSE);
     RequestRead();
@@ -1190,8 +1267,103 @@ static LRESULT CALLBACK PanelWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM 
 // Flyout integration
 // ---------------------------------------------------------------------------
 
+// Bold title + status line, painted over atom(w7batthead) (double buffered).
+static LRESULT CALLBACK HeaderWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_NCHITTEST:
+            return HTTRANSPARENT;
+        case WM_NCDESTROY:
+            if (g_hHeader == hwnd) g_hHeader = nullptr;
+            break;
+        case WM_PAINT:
+        case WM_PRINTCLIENT: {
+            PAINTSTRUCT ps;
+            HDC target = msg == WM_PAINT ? BeginPaint(hwnd, &ps) : (HDC)wParam;
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            int dpi = GetWindowDpi(hwnd);
+            HDC hdc = CreateCompatibleDC(target);
+            HBITMAP bmp = CreateCompatibleBitmap(target, std::max(1L, rc.right), std::max(1L, rc.bottom));
+            HGDIOBJ oldBmp = SelectObject(hdc, bmp);
+            bool bg = false;
+            if (HTHEME th = OpenThemeData(hwnd, L"Flyout")) {
+                if (g_hDui) {
+                    RECT rcDui;
+                    GetClientRect(g_hDui, &rcDui);
+                    MapWindowPoints(g_hDui, hwnd, (POINT*)&rcDui, 2);
+                    bg = SUCCEEDED(DrawThemeBackground(th, hdc, 6, 0, &rcDui, &rc));
+                }
+                CloseThemeData(th);
+            }
+            if (!bg) FillRect(hdc, &rc, GetSysColorBrush(COLOR_WINDOW));
+            HFONT body = CreateFlyoutFont(dpi);
+            LOGFONTW lf;
+            GetObjectW(body, sizeof(lf), &lf);
+            lf.lfWeight = FW_BOLD;
+            HFONT bold = CreateFontIndirectW(&lf);
+            HGDIOBJ oldFont = SelectObject(hdc, body);
+            TEXTMETRICW tm;
+            GetTextMetricsW(hdc, &tm);
+            int gap = Scale(2, dpi);
+            int y = (rc.bottom - (tm.tmHeight * 2 + gap)) / 2;
+            SetBkMode(hdc, TRANSPARENT);
+            SetTextColor(hdc, GetFlyoutTextColor());
+            RECT r1 = {0, y, rc.right, y + tm.tmHeight};
+            SelectObject(hdc, bold);
+            DrawTextW(hdc, GetHeaderTitle(), -1, &r1, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            RECT r2 = {0, y + tm.tmHeight + gap, rc.right, y + tm.tmHeight * 2 + gap};
+            SelectObject(hdc, body);
+            WCHAR fallback[64] = L"";
+            if (!g_statusText[0]) {
+                SYSTEM_POWER_STATUS sps = {};
+                if (GetSystemPowerStatus(&sps) && sps.BatteryLifePercent <= 100)
+                    swprintf_s(fallback, L"%u%% remaining", sps.BatteryLifePercent);
+            }
+            DrawTextW(hdc, g_statusText[0] ? g_statusText : fallback, -1, &r2, DT_LEFT | DT_SINGLELINE | DT_NOPREFIX | DT_END_ELLIPSIS);
+            SelectObject(hdc, oldFont);
+            DeleteObject(bold);
+            DeleteObject(body);
+            BitBlt(target, 0, 0, rc.right, rc.bottom, hdc, 0, 0, SRCCOPY);
+            SelectObject(hdc, oldBmp);
+            DeleteObject(bmp);
+            DeleteDC(hdc);
+            if (msg == WM_PAINT) EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_APP_DESTROYPANEL:
+            DestroyWindow(hwnd);
+            return 0;
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+static void PlaceChild(HWND* phwnd, LPCWSTR cls, DWORD style, void* el) {
+    RECT rc;
+    if (!GetElementRect(el, &rc)) {
+        if (*phwnd && IsWindowVisible(*phwnd)) ShowWindow(*phwnd, SW_HIDE);
+        return;
+    }
+    if (!*phwnd) {
+        *phwnd = CreateWindowExW(0, cls, L"", WS_CHILD | WS_CLIPSIBLINGS | style, rc.left, rc.top,
+                                 rc.right - rc.left, rc.bottom - rc.top, g_hDui, nullptr, g_hInst, nullptr);
+        if (!*phwnd) return;
+        SetWindowPos(*phwnd, HWND_TOP, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+    }
+    RECT cur;
+    GetWindowRect(*phwnd, &cur);
+    MapWindowPoints(nullptr, g_hDui, (POINT*)&cur, 2);
+    if (!EqualRect(&cur, &rc)) {
+        SetWindowPos(*phwnd, nullptr, rc.left, rc.top, rc.right - rc.left, rc.bottom - rc.top,
+                     SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    if (!IsWindowVisible(*phwnd)) ShowWindow(*phwnd, SW_SHOWNA);
+}
+
 static void UpdatePanel() {
     if (!g_hDui || !IsWindow(g_hDui)) return;
+    PlaceChild(&g_hHeader, kHeaderClass, 0, g_headEl);
     RECT rc;
     bool have = GetSpacerRect(&rc);
     if (!have) {
@@ -1232,6 +1404,8 @@ static LRESULT CALLBACK DuiSubclassProc(HWND hwnd, UINT msg, WPARAM wParam, LPAR
             }
             g_hDui = nullptr;
             g_spacer = nullptr;
+            g_hHeader = nullptr;
+            g_headEl = nullptr;
             break;
     }
     return DefSubclassProc(hwnd, msg, wParam, lParam);
@@ -1248,6 +1422,7 @@ static void OnFlyoutShown(HWND hFlyout) {
             EnsureSpacer(root);
         }
     }
+    UpdateBatteryHeader(GetPropW(hFlyout, kRootProp));
     if (dui != g_hDui) {
         g_hDui = dui;
         WindhawkUtils::SetWindowSubclassFromAnyThread(dui, DuiSubclassProc, 0);
@@ -1358,6 +1533,52 @@ static int ComputeSpacerHeightRp() {
     return (l.height * 96 + dpi - 1) / dpi;
 }
 
+// Header height: two body-font lines + 2rp gap + 5rp top/bottom, in rp.
+static int ComputeHeaderHeightRp() {
+    int dpi = (int)GetDpiForSystem();
+    if (dpi <= 0) dpi = 96;
+    HFONT f = CreateFlyoutFont(dpi);
+    HDC hdc = GetDC(nullptr);
+    HGDIOBJ o = SelectObject(hdc, f);
+    TEXTMETRICW tm;
+    GetTextMetricsW(hdc, &tm);
+    SelectObject(hdc, o);
+    ReleaseDC(nullptr, hdc);
+    DeleteObject(f);
+    int px = tm.tmHeight * 2 + Scale(2 + 10, dpi);
+    return (px * 96 + dpi - 1) / dpi;
+}
+
+// In the main battery template: the icon is centred with no extra left padding (on the
+// 16rp grid like Action Center), stobject's description leaves the layout and an empty
+// atom(w7batthead) reserves the area the mod draws the two text lines into.
+static void PatchBatteryHeader(std::wstring& xml) {
+    size_t tpl = xml.find(L"'MainBatteryElement'");
+    if (tpl == std::wstring::npos) return;
+    size_t next = xml.find(L"resid", tpl + 20);   // end of this template
+    if (next == std::wstring::npos) next = xml.size();
+    size_t icon = xml.find(L"atom(BatteryIcon)", tpl);
+    size_t desc = xml.find(L"atom(BatteryDescription)", tpl);
+    if (icon == std::wstring::npos || desc == std::wstring::npos || desc > next) return;
+    // description: LayoutPos 'client' -> 'none'
+    size_t lp = xml.find(L"'client'", desc);
+    size_t descEnd = xml.find(L"/>", desc);
+    if (lp == std::wstring::npos || lp > descEnd) return;
+    xml.replace(lp, 8, L"'none'");
+    size_t descStart = xml.rfind(L"<element", desc);
+    WCHAR head[200];
+    swprintf_s(head, L"<element id='atom(w7batthead)' LayoutPos='client' Height='%drp'/>\n",
+               ComputeHeaderHeightRp());
+    xml.insert(descStart, head);
+    // icon: centred, 0rp left / 10rp right padding
+    size_t iconEnd = xml.find(L"/>", icon);
+    size_t pad = xml.find(L"rect(5rp,5rp,5rp,5rp)", icon);
+    if (pad != std::wstring::npos && pad < iconEnd) {
+        xml.replace(pad, 21, L"rect(0rp,5rp,10rp,5rp)");
+    }
+    xml.insert(icon + 17, L"' contentalign='middleleft");
+}
+
 static HRESULT WINAPI SetXMLFromResource_hook(void* pThis, UINT id, HINSTANCE hRes, HINSTANCE hCtl) {
     HMODULE stobject = GetModuleHandleW(L"stobject.dll");
     Wh_Log(L"SetXMLFromResource id=%u hRes=%p stobject=%p", id, hRes, stobject);
@@ -1384,7 +1605,16 @@ static HRESULT WINAPI SetXMLFromResource_hook(void* pThis, UINT id, HINSTANCE hR
                            L"\n<element id='atom(%s)' LayoutPos='bottom' Height='%drp' Width='%drp' Accessible='false'/>",
                            kSpacerId, ComputeSpacerHeightRp(), kFlyoutMinWidthRp);
                 xml.insert(end + 2, spacer);
+                PatchBatteryHeader(xml);
                 g_patchedXml = std::move(xml);
+#ifdef W7B_FILE_LOG
+                {
+                    WCHAR p[MAX_PATH];
+                    ExpandEnvironmentStringsW(L"%TEMP%\\w7bright.xml", p, MAX_PATH);
+                    FILE* f = _wfopen(p, L"wb");
+                    if (f) { fwrite(g_patchedXml.data(), 2, g_patchedXml.size(), f); fclose(f); }
+                }
+#endif
                 HRESULT hr = pSetXML(pThis, g_patchedXml.c_str(), hRes, hCtl);
                 Wh_Log(L"Patched stobject UIFILE 500: hr=%08X", hr);
                 if (SUCCEEDED(hr)) {
@@ -1401,7 +1631,10 @@ static HRESULT WINAPI SetXMLFromResource_hook(void* pThis, UINT id, HINSTANCE hR
 static HRESULT WINAPI CreateElement_hook(void* pThis, LPCWSTR resid, void* pSubstitute, void* pParent,
                                          DWORD* pdwDefer, void** ppElement) {
     HRESULT hr = pCreateElement_orig(pThis, resid, pSubstitute, pParent, pdwDefer, ppElement);
-    if (SUCCEEDED(hr) && ppElement && *ppElement) HideStockElements(*ppElement);
+    if (SUCCEEDED(hr) && ppElement && *ppElement) {
+        HideStockElements(*ppElement);
+        UpdateBatteryHeader(*ppElement);
+    }
     if (FAILED(hr) || !ppElement || !*ppElement || !((ULONG_PTR)resid >> 16) ||
         _wcsicmp(resid, L"main") != 0) {
         return hr;
@@ -1519,6 +1752,11 @@ BOOL Wh_ModInit() {
     GetDuiProc(dui, "?SetHeight@Element@DirectUI@@QEAAJH@Z", &pSetHeight);
     GetDuiProc(dui, "?SetID@Element@DirectUI@@QEAAJPEBG@Z", &pSetID);
     GetDuiProc(dui, "?SetWidth@Element@DirectUI@@QEAAJH@Z", &pSetWidth);
+    GetDuiProc(dui, "?SetContentString@Element@DirectUI@@QEAAJPEBG@Z", &pSetContentString);
+    GetDuiProc(dui, "?GetID@Element@DirectUI@@QEAAGXZ", &pGetID);
+    if (pSetContentString && pGetID) {
+        Wh_SetFunctionHook((void*)pSetContentString, (void*)SetContentString_hook, (void**)&pSetContentString_orig);
+    }
     void* pSetXMLFromResource = (void*)GetProcAddress(
         dui, "?SetXMLFromResource@DUIXmlParser@DirectUI@@QEAAJIPEAUHINSTANCE__@@0@Z");
     void* pCreateElement = (void*)GetProcAddress(
@@ -1552,6 +1790,10 @@ BOOL Wh_ModInit() {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.lpszClassName = kPanelClass;
     RegisterClassExW(&wc);
+    wc.style = 0;
+    wc.lpfnWndProc = HeaderWndProc;
+    wc.lpszClassName = kHeaderClass;
+    RegisterClassExW(&wc);
 
     g_hWorkerEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_hWorker = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
@@ -1571,6 +1813,9 @@ void Wh_ModAfterInit() {
 void Wh_ModUninit() {
     Wh_Log(L"Uninit");
     if (g_hPanel && IsWindow(g_hPanel)) SendMessageW(g_hPanel, WM_APP_DESTROYPANEL, 0, 0);
+    if (g_hHeader && IsWindow(g_hHeader)) SendMessageW(g_hHeader, WM_APP_DESTROYPANEL, 0, 0);
+    g_hHeader = nullptr;
+    g_headEl = nullptr;
     g_hPanel = nullptr;
     if (g_hDui && IsWindow(g_hDui)) WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_hDui, DuiSubclassProc);
     if (g_hFlyout && IsWindow(g_hFlyout)) WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_hFlyout, FlyoutSubclassProc);
@@ -1594,5 +1839,6 @@ void Wh_ModUninit() {
         g_hWorkerEvent = nullptr;
     }
     UnregisterClassW(kPanelClass, g_hInst);
+    UnregisterClassW(kHeaderClass, g_hInst);
     if (g_gdiplusToken) Gdiplus::GdiplusShutdown(g_gdiplusToken);
 }
