@@ -2,7 +2,7 @@
 // @id              win7-battery-flyout-brightness
 // @name            Win7 Battery Flyout Brightness
 // @description     Adds a Windows 7 style "Screen brightness" slider and an "Enable adaptive brightness" checkbox to the legacy battery flyout
-// @version         1.2.0
+// @version         1.2.1
 // @author          ssttnd
 // @github          https://github.com/ssttnd
 // @include         explorer.exe
@@ -213,9 +213,9 @@ static void* g_headEl;   // DirectUI element reserving the header area
 static LPCWSTR GetHeaderTitle() {
     SYSTEM_POWER_STATUS sps = {};
     GetSystemPowerStatus(&sps);
-    if (sps.BatteryFlag != 255 && (sps.BatteryFlag & 8)) return L"Charging";
-    if (sps.ACLineStatus == 1 && sps.BatteryLifePercent >= 100) return L"Fully charged";
-    return L"Battery remaining";
+    if (sps.BatteryFlag != 255 && (sps.BatteryFlag & 8)) return L"Battery charging";
+    if (sps.ACLineStatus == 1 && sps.BatteryLifePercent >= 100) return L"Battery fully charged";
+    return L"Battery discharging";
 }
 
 static HRESULT(WINAPI* pSetContentString_orig)(void* pThis, LPCWSTR s);

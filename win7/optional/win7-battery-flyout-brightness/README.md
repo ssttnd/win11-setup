@@ -5,7 +5,7 @@
 блок яркости в стиле Windows 7:
 
 - **Шапка как у Центра поддержки** (1.2): иконка батареи слева по центру, жирный
-  заголовок *Battery remaining* / *Charging* / *Fully charged* и под ним строка
+  заголовок *Battery discharging* / *Battery charging* / *Battery fully charged* и под ним строка
   процентов тем же размером. При зарядке показывается время до полного заряда:
   *39%, 3h 15m remaining* (из `CallNtPowerInformation(SystemBatteryState)`). Шапку
   рисует мод (DirectUI не даёт жирный шрифт темы), место под неё резервирует элемент
