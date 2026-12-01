@@ -1,0 +1,734 @@
+diff --git a/win7-network-flyout-recreation.wh.cpp b/win7-network-flyout-recreation.wh.cpp
+index f9e4b76..e7469bc 100644
+--- a/win7-network-flyout-recreation.wh.cpp
++++ b/win7-network-flyout-recreation.wh.cpp
+@@ -1,8 +1,8 @@
+ // ==WindhawkMod==
+-// @id             win7-network-flyout-recreation
+-// @name           Windows 7 Network Flyout Recreation
+-// @description    This mod accurately recreates the Windows 7 network flyout for Windows 10 and 11 and it restores the Network Sharing Center Control Panel page
+-// @version        5.2.0
++// @id             win7-network-flyout-recreation-fix
++// @name           Windows 7 Network Flyout Recreation (HiDPI + flicker fix + Enterprise)
++// @description    Local fork of babamohammed's 5.2.0: DPI-scaled "Connected"/"Connecting" labels, no flicker when clicking networks/buttons, and username/password login for WPA2-Enterprise (PEAP-MSCHAPv2) networks
++// @version        5.2.0-fix2
+ // @author         babamohammed
+ // @github         https://github.com/babamohammed2022
+ // @include        explorer.exe
+@@ -134,6 +134,15 @@ If any issues are encountered, please report them to the author of the mod.
+     - hc-black: High Contrast Black
+     - hc1: "High Contrast #1"
+     - hc2: "High Contrast #2"
++- enterpriseValidateServer: true
++  $name: "Enterprise Wi-Fi: validate server certificate"
++  $description: "For WPA2-Enterprise (username + password, PEAP-MSCHAPv2) networks. When on, the RADIUS server certificate must chain to a trusted root (and match the names/CA below if set); there is no 'continue connecting?' prompt on this setup, so an untrusted server just fails. When off, any server is accepted: anyone running a fake access point with the same name can capture the login, so only turn it off if the network's IT says to."
++- enterpriseServerNames: ""
++  $name: "Enterprise Wi-Fi: RADIUS server names"
++  $description: "Optional. Server name(s) the certificate must match, separated by ';' (e.g. radius.example.edu). Ask the network's IT."
++- enterpriseTrustedRootCA: ""
++  $name: "Enterprise Wi-Fi: trusted root CA thumbprint"
++  $description: "Optional. SHA-1 thumbprint (40 hex chars, spaces allowed) of the root CA that issued the RADIUS certificate."
+ */
+ // ==/WindhawkModSettings==
+ // ## Changelog
+@@ -420,6 +429,12 @@ struct ModSettings {
+     int  theme;          // THEME_LIGHT, THEME_DARK, THEME_SYSTEM, THEME_CLASSIC, THEME_HCWHITE, THEME_HCBLACK, THEME_HC1 or THEME_HC2
+ } g_Settings = { TRUE, FALSE, 3000, 0, FALSE, TRUE, TRUE, THEME_LIGHT };
+ 
++// fix2: WPA2-Enterprise settings, kept outside ModSettings so the positional
++// initializer above stays untouched.
++static BOOL  g_EntValidateServer = TRUE;
++static WCHAR g_EntServerNames[512] = {0};
++static WCHAR g_EntTrustedRootCA[64] = {0};   // "aa bb ..." or empty
++
+ void LoadSettings() {
+     int raw_intercept  = Wh_GetIntSetting(L"interceptNativeFlyout");
+     int raw_privacy    = Wh_GetIntSetting(L"privacyMode");
+@@ -463,6 +478,27 @@ void LoadSettings() {
+     if (g_Settings.refreshInterval > 0 && g_Settings.refreshInterval < 1000) {
+         g_Settings.refreshInterval = 1000;
+     }
++
++    // fix2: WPA2-Enterprise options (see the settings block).
++    g_EntValidateServer = Wh_GetIntSetting(L"enterpriseValidateServer") != 0;
++    {
++        WindhawkUtils::StringSetting names = WindhawkUtils::StringSetting::make(L"enterpriseServerNames");
++        StringCchCopyW(g_EntServerNames, ARRAYSIZE(g_EntServerNames), names.get() ? names.get() : L"");
++        WindhawkUtils::StringSetting ca = WindhawkUtils::StringSetting::make(L"enterpriseTrustedRootCA");
++        // Normalise the thumbprint to "aa bb cc ..." (the form the PEAP
++        // profile schema expects); drop anything that isn't a hex digit.
++        const WCHAR* src = ca.get() ? ca.get() : L"";
++        WCHAR hex[64] = {0}; int n = 0;
++        for (; *src && n < 40; src++)
++            if (iswxdigit(*src)) hex[n++] = (WCHAR)towlower(*src);
++        g_EntTrustedRootCA[0] = L'\0';
++        if (n == 40) {
++            for (int i = 0; i < 40; i += 2) {
++                WCHAR pair[4] = { hex[i], hex[i + 1], (WCHAR)(i + 2 < 40 ? L' ' : L'\0'), 0 };
++                StringCchCatW(g_EntTrustedRootCA, ARRAYSIZE(g_EntTrustedRootCA), pair);
++            }
++        }
++    }
+ }
+ 
+ 
+@@ -2652,8 +2688,25 @@ typedef struct {
+     // worker got here (g_hWndCheckboxConnect is cleared in WM_DESTROY), and
+     // could stall unload if the UI thread is gone or not pumping.
+     BOOL autoConnect;
++    // fix2: WPA2-Enterprise (802.1X, PEAP-MSCHAPv2) credentials. Wiped by the
++    // worker's CtxGuard together with `password`.
++    BOOL  isEnterprise;
++    WCHAR entUser[257];
++    WCHAR entPassword[257];
+ } AsyncConnectContext;
+ 
++// fix2: 802.1X networks are the non-PSK WPA/WPA2/WPA3 auth algorithms.
++static inline BOOL IsEnterpriseAuth(DOT11_AUTH_ALGORITHM a) {
++    return a == DOT11_AUTH_ALGO_WPA || a == DOT11_AUTH_ALGO_RSNA ||
++           a == DOT11_AUTH_ALGO_WPA3;
++}
++
++// fix2: the few strings the Enterprise login needs. Russian when the active
++// locale pack is Russian, English otherwise (the stock LocalePack table is
++// positional and only partly filled, so it isn't extended).
++enum EntStrId { ENT_TITLE, ENT_INSTR, ENT_USER, ENT_PASS, ENT_EMPTY_USER, ENT_FAILED, ENT_COUNT };
++static const WCHAR* EntStr(int id);
++
+ // -------------------------------------------------------
+ // Windows version detection
+ // -------------------------------------------------------
+@@ -3716,6 +3769,28 @@ void DetermineLocale() {
+     }
+ }
+ 
++static const WCHAR* EntStr(int id) {
++    static const WCHAR* const en[ENT_COUNT] = {
++        L"Windows Security",
++        L"Network Authentication: please enter user credentials",
++        L"User name:",
++        L"Password:",
++        L"Please enter a user name.",
++        L"Windows was unable to sign in to this network. Check the user name, password and the server certificate settings of the mod, then try again.",
++    };
++    static const WCHAR* const ru[ENT_COUNT] = {
++        L"Безопасность Windows",
++        L"Проверка подлинности в сети: введите учётные данные",
++        L"Имя пользователя:",
++        L"Пароль:",
++        L"Введите имя пользователя.",
++        L"Не удалось войти в эту сеть. Проверьте имя пользователя, пароль и настройки проверки сертификата в моде и попробуйте снова.",
++    };
++    if (id < 0 || id >= ENT_COUNT) return L"";
++    BOOL isRu = g_CurrentLocalePack && PRIMARYLANGID(g_CurrentLocalePack->langId) == LANG_RUSSIAN;
++    return isRu ? ru[id] : en[id];
++}
++
+ static const WCHAR* SignalQualityToString(ULONG quality) {
+     if (quality > 80) return LOC(STR_SIG_EXCELLENT);
+     if (quality > 60) return LOC(STR_SIG_GOOD);
+@@ -5660,8 +5735,17 @@ typedef struct {
+     WCHAR* passwordBuffer;
+     DWORD  bufferSize;
+     BOOL   confirmed;
++    // fix2: non-NULL = Enterprise mode (adds a "User name" field, id 104).
++    WCHAR* userBuffer;
++    DWORD  userBufferSize;
+ } PasswordDlgData;
+ 
++// fix2: vertical offset of the password row/checkbox in Enterprise mode,
++// where the user-name row sits above them.
++static inline int PwdDlgRowShift(const PasswordDlgData* d) {
++    return (d && d->userBuffer) ? ScaleDpi(32) : 0;
++}
++
+ static BOOL g_bPwdHoverOk     = FALSE;
+ static BOOL g_bPwdHoverCancel = FALSE;
+ 
+@@ -5683,6 +5767,11 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
+             int bx = ScaleDpi(144), by = ScaleDpi(49);
+             int bw = ScaleDpi(245) + 1, bh = ScaleDpi(20) + 1;
+             Rectangle(hdc, bx, by, bx + bw, by + bh);
++            if (data && data->userBuffer) {
++                // fix2: second (password) edit box border in Enterprise mode.
++                int by2 = by + PwdDlgRowShift(data);
++                Rectangle(hdc, bx, by2, bx + bw, by2 + bh);
++            }
+             SelectObject(hdc, hOldBr);
+             SelectObject(hdc, hOldPen);
+             DeleteObject(hPen);
+@@ -5763,33 +5852,51 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
+             CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
+         g_hFontPwdDlg = hFontDlg;
+         SendMessageW(hwnd, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
+-        HWND hInstr = CreateWindowExW(0, WC_STATICW, LOC(STR_PWD_INSTRUCTIONS),
++        const BOOL isEnt = (data->userBuffer != NULL);
++        const int rowShift = PwdDlgRowShift(data);
++        HWND hInstr = CreateWindowExW(0, WC_STATICW,
++            isEnt ? EntStr(ENT_INSTR) : LOC(STR_PWD_INSTRUCTIONS),
+             WS_CHILD|WS_VISIBLE, ScaleDpi(15), ScaleDpi(15), ScaleDpi(380), ScaleDpi(20), hwnd, (HMENU)200, cs->hInstance, NULL);
+         SendMessageW(hInstr, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
+-        
+-        HWND hLabel = CreateWindowExW(0, WC_STATICW, LOC(STR_PWD_LABEL),
+-            WS_CHILD|WS_VISIBLE, ScaleDpi(15), ScaleDpi(53), ScaleDpi(125), ScaleDpi(18), hwnd, NULL, cs->hInstance, NULL);
+-        SendMessageW(hLabel, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
+-        
++
+         BOOL bDarkPwd = IsDarkEffective();
+         BOOL bOwnerDrawPwdBtn = ShouldUseOwnerDrawButtons();
+         DWORD dwEditExStyle = bDarkPwd ? 0 : WS_EX_CLIENTEDGE;
+-        
++
++        HWND hUserEdit = NULL;
++        if (isEnt) {
++            // fix2: "User name:" row, above the password row.
++            HWND hUserLabel = CreateWindowExW(0, WC_STATICW, EntStr(ENT_USER),
++                WS_CHILD|WS_VISIBLE, ScaleDpi(15), ScaleDpi(53), ScaleDpi(125), ScaleDpi(18), hwnd, NULL, cs->hInstance, NULL);
++            SendMessageW(hUserLabel, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
++            hUserEdit = CreateWindowExW(dwEditExStyle, WC_EDITW, L"",
++                WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
++                ScaleDpi(145), ScaleDpi(50), ScaleDpi(245), ScaleDpi(20), hwnd, (HMENU)104, cs->hInstance, NULL);
++            SendMessageW(hUserEdit, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
++            SendMessageW(hUserEdit, EM_LIMITTEXT, data->userBufferSize - 1, 0);
++            if (bDarkPwd) SetWindowTheme(hUserEdit, L"DarkMode_Explorer", NULL);
++        }
++
++        HWND hLabel = CreateWindowExW(0, WC_STATICW, isEnt ? EntStr(ENT_PASS) : LOC(STR_PWD_LABEL),
++            WS_CHILD|WS_VISIBLE, ScaleDpi(15), ScaleDpi(53) + rowShift, ScaleDpi(125), ScaleDpi(18), hwnd, NULL, cs->hInstance, NULL);
++        SendMessageW(hLabel, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
++
+         HWND hEdit = CreateWindowExW(dwEditExStyle, WC_EDITW, L"",
+-            WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,
+-            ScaleDpi(145), ScaleDpi(50), ScaleDpi(245), ScaleDpi(20), hwnd, (HMENU)101, cs->hInstance, NULL);
++            WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
++            ScaleDpi(145), ScaleDpi(50) + rowShift, ScaleDpi(245), ScaleDpi(20), hwnd, (HMENU)101, cs->hInstance, NULL);
+         SendMessageW(hEdit, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
+         SendMessageW(hEdit, EM_SETPASSWORDCHAR, 0x25CF, 0);
++        if (isEnt) SendMessageW(hEdit, EM_LIMITTEXT, data->bufferSize - 1, 0);
+         if (bDarkPwd) SetWindowTheme(hEdit, L"DarkMode_Explorer", NULL);
+-        SetFocus(hEdit);
+-        
++        SetFocus(hUserEdit ? hUserEdit : hEdit);
++
+         HWND hCheck = CreateWindowExW(0, WC_BUTTONW, L"",
+-            WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX, ScaleDpi(135), ScaleDpi(80), ScaleDpi(18), ScaleDpi(18), hwnd, (HMENU)102, cs->hInstance, NULL);
++            WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX, ScaleDpi(135), ScaleDpi(80) + rowShift, ScaleDpi(18), ScaleDpi(18), hwnd, (HMENU)102, cs->hInstance, NULL);
+         SendMessageW(hCheck, BM_SETCHECK, BST_CHECKED, 0);
+         if (bDarkPwd) SetWindowTheme(hCheck, L"DarkMode_Explorer", NULL);
+-        
++
+         HWND hCheckText = CreateWindowExW(0, WC_STATICW, LOC(STR_PWD_HIDE_CHARS),
+-            WS_CHILD|WS_VISIBLE|SS_NOTIFY, ScaleDpi(156), ScaleDpi(80), ScaleDpi(200), ScaleDpi(18), hwnd, (HMENU)103, cs->hInstance, NULL);
++            WS_CHILD|WS_VISIBLE|SS_NOTIFY, ScaleDpi(156), ScaleDpi(80) + rowShift, ScaleDpi(200), ScaleDpi(18), hwnd, (HMENU)103, cs->hInstance, NULL);
+         SendMessageW(hCheckText, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
+         
+         if (bDarkPwd) {
+@@ -6003,8 +6110,19 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
+             return 0;
+         }
+         if (LOWORD(wParam) == IDOK) {
+-            if (data) { 
+-                GetDlgItemTextW(hwnd, 101, data->passwordBuffer, data->bufferSize); 
++            if (data && data->userBuffer) {
++                // fix2: Enterprise mode needs a user name too.
++                GetDlgItemTextW(hwnd, 104, data->userBuffer, data->userBufferSize);
++                const WCHAR* u = data->userBuffer;
++                while (*u == L' ' || *u == L'\t') u++;
++                if (*u == L'\0') {
++                    MessageBoxW(hwnd, EntStr(ENT_EMPTY_USER), LOC(STR_ERROR_TITLE), MB_OK | MB_ICONWARNING);
++                    SetFocus(GetDlgItem(hwnd, 104));
++                    return 0;
++                }
++            }
++            if (data) {
++                GetDlgItemTextW(hwnd, 101, data->passwordBuffer, data->bufferSize);
+                 WCHAR* p = data->passwordBuffer;
+                 while (*p == L' ' || *p == L'\t') p++;
+                 if (*p == L'\0') {
+@@ -6036,7 +6154,8 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
+     return DefWindowProcW(hwnd, uMsg, wParam, lParam);
+ }
+ 
+-BOOL PromptNetworkPassword(HWND hParent, WCHAR* passwordBuffer, DWORD bufferSize) {
++BOOL PromptNetworkPassword(HWND hParent, WCHAR* passwordBuffer, DWORD bufferSize,
++                           WCHAR* userBuffer = NULL, DWORD userBufferSize = 0) {
+     if (!SafeToAccessUI()) return FALSE;
+     g_inPasswordPrompt = TRUE;
+     HINSTANCE hInst = HINST_THISCOMPONENT;
+@@ -6060,7 +6179,7 @@ BOOL PromptNetworkPassword(HWND hParent, WCHAR* passwordBuffer, DWORD bufferSize
+         }
+     }
+     
+-    PasswordDlgData data = { passwordBuffer, bufferSize, FALSE };
++    PasswordDlgData data = { passwordBuffer, bufferSize, FALSE, userBuffer, userBufferSize };
+     RECT rcWork;
+     HMONITOR hMon = MonitorFromWindow(hParent ? hParent : FindWindowW(L"Shell_TrayWnd", NULL), MONITOR_DEFAULTTONEAREST);
+     MONITORINFO mi = { sizeof(mi) };
+@@ -6068,11 +6187,11 @@ BOOL PromptNetworkPassword(HWND hParent, WCHAR* passwordBuffer, DWORD bufferSize
+         rcWork = mi.rcWork;
+     else
+         SystemParametersInfoW(SPI_GETWORKAREA, 0, &rcWork, 0);
+-    int dlgW=ScaleDpi(420), dlgH=ScaleDpi(180);
+-    
++    int dlgW=ScaleDpi(420), dlgH=ScaleDpi(180) + PwdDlgRowShift(&data);
++
+     HWND hDlg = CreateWindowExW(
+         WS_EX_DLGMODALFRAME|WS_EX_WINDOWEDGE|WS_EX_TOPMOST,
+-        wc.lpszClassName, LOC(STR_PWD_TITLE),
++        wc.lpszClassName, userBuffer ? EntStr(ENT_TITLE) : LOC(STR_PWD_TITLE),
+         WS_POPUP|WS_CAPTION|WS_SYSMENU,
+         rcWork.right-dlgW-10, rcWork.bottom-dlgH-5, dlgW,dlgH,
+         hParent, NULL, hInst, &data);
+@@ -6096,6 +6215,9 @@ BOOL PromptNetworkPassword(HWND hParent, WCHAR* passwordBuffer, DWORD bufferSize
+         BOOL got = GetMessageW(&msg, NULL, 0, 0);
+         if (got == 0) { quitting = TRUE; break; }
+         if (got == -1) break;
++        // fix2: with two fields, Tab must move between them (and Enter
++        // should press OK); let the dialog manager handle the keyboard.
++        if (userBuffer && IsWindow(hDlg) && IsDialogMessageW(hDlg, &msg)) continue;
+         TranslateMessage(&msg);
+         DispatchMessageW(&msg);
+     }
+@@ -6208,6 +6330,128 @@ void BuildWlanProfileXml(const WifiNetworkItem* item, const WCHAR* password, BOO
+     SecureZeroMemory(escapedPwd, sizeof(escapedPwd));
+ }
+ 
++// -------------------------------------------------------
++// fix2: WPA2-Enterprise (802.1X) with PEAP + EAP-MSCHAPv2.
++// On this setup Windows' own credential / "continue connecting?" prompts for
++// 802.1X never appear (the stock shell UI that answers them is replaced), so
++// the profile is built with everything pre-answered: user auth mode, cached
++// user credentials (set separately via WlanSetProfileEapXmlUserData) and
++// server-validation prompts disabled - validation itself is governed by the
++// enterprise* mod settings.
++// -------------------------------------------------------
++static std::wstring XmlEscape(const WCHAR* src) {
++    std::wstring out;
++    for (; src && *src; ++src) {
++        switch (*src) {
++            case L'&':  out += L"&amp;";  break;
++            case L'<':  out += L"&lt;";   break;
++            case L'>':  out += L"&gt;";   break;
++            case L'\"': out += L"&quot;"; break;
++            case L'\'': out += L"&apos;"; break;
++            default:    out += *src;      break;
++        }
++    }
++    return out;
++}
++
++static std::wstring BuildEnterpriseProfileXml(const WCHAR* ssid,
++                                              DOT11_AUTH_ALGORITHM authAlgo,
++                                              DOT11_CIPHER_ALGORITHM cipherAlgo,
++                                              BOOL autoConnect) {
++    const WCHAR* authStr = (authAlgo == DOT11_AUTH_ALGO_WPA)  ? L"WPA"
++                         : (authAlgo == DOT11_AUTH_ALGO_WPA3) ? L"WPA3ENT"
++                                                              : L"WPA2";
++    const WCHAR* encStr = (cipherAlgo == DOT11_CIPHER_ALGO_TKIP ||
++                           cipherAlgo == DOT11_CIPHER_ALGO_WPA_USE_GROUP) ? L"TKIP" : L"AES";
++    const BOOL validate = g_EntValidateServer;
++    const BOOL haveNames = validate && g_EntServerNames[0] != L'\0';
++    const BOOL haveCA = validate && g_EntTrustedRootCA[0] != L'\0';
++    std::wstring s = XmlEscape(ssid);
++
++    std::wstring xml;
++    xml += L"<?xml version=\"1.0\"?>"
++           L"<WLANProfile xmlns=\"http://www.microsoft.com/networking/WLAN/profile/v1\">";
++    xml += L"<name>" + s + L"</name>";
++    xml += L"<SSIDConfig><SSID><name>" + s + L"</name></SSID></SSIDConfig>";
++    xml += L"<connectionType>ESS</connectionType>";
++    xml += std::wstring(L"<connectionMode>") + (autoConnect ? L"auto" : L"manual") + L"</connectionMode>";
++    xml += L"<MSM><security>";
++    xml += std::wstring(L"<authEncryption><authentication>") + authStr +
++           L"</authentication><encryption>" + encStr +
++           L"</encryption><useOneX>true</useOneX></authEncryption>";
++    xml += L"<OneX xmlns=\"http://www.microsoft.com/networking/OneX/v1\">"
++           L"<cacheUserData>true</cacheUserData>"
++           L"<authMode>user</authMode>"
++           L"<EAPConfig><EapHostConfig xmlns=\"http://www.microsoft.com/provisioning/EapHostConfig\">"
++           L"<EapMethod>"
++           L"<Type xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">25</Type>"
++           L"<VendorId xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">0</VendorId>"
++           L"<VendorType xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">0</VendorType>"
++           L"<AuthorId xmlns=\"http://www.microsoft.com/provisioning/EapCommon\">0</AuthorId>"
++           L"</EapMethod>"
++           L"<Config xmlns=\"http://www.microsoft.com/provisioning/EapHostConfig\">"
++           L"<Eap xmlns=\"http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1\">"
++           L"<Type>25</Type>"
++           L"<EapType xmlns=\"http://www.microsoft.com/provisioning/MsPeapConnectionPropertiesV1\">"
++           L"<ServerValidation>"
++           L"<DisableUserPromptForServerValidation>true</DisableUserPromptForServerValidation>";
++    xml += L"<ServerNames>" + (haveNames ? XmlEscape(g_EntServerNames) : std::wstring()) + L"</ServerNames>";
++    if (haveCA)
++        xml += std::wstring(L"<TrustedRootCA>") + g_EntTrustedRootCA + L"</TrustedRootCA>";
++    xml += L"</ServerValidation>"
++           L"<FastReconnect>true</FastReconnect>"
++           L"<InnerEapOptional>false</InnerEapOptional>"
++           L"<Eap xmlns=\"http://www.microsoft.com/provisioning/BaseEapConnectionPropertiesV1\">"
++           L"<Type>26</Type>"
++           L"<EapType xmlns=\"http://www.microsoft.com/provisioning/MsChapV2ConnectionPropertiesV1\">"
++           L"<UseWinLogonCredentials>false</UseWinLogonCredentials>"
++           L"</EapType></Eap>"
++           L"<EnableQuarantineChecks>false</EnableQuarantineChecks>"
++           L"<RequireCryptoBinding>false</RequireCryptoBinding>"
++           L"<PeapExtensions>";
++    xml += std::wstring(L"<PerformServerValidation xmlns=\"http://www.microsoft.com/provisioning/MsPeapConnectionPropertiesV2\">") +
++           (validate ? L"true" : L"false") + L"</PerformServerValidation>";
++    xml += std::wstring(L"<AcceptServerName xmlns=\"http://www.microsoft.com/provisioning/MsPeapConnectionPropertiesV2\">") +
++           (haveNames ? L"true" : L"false") + L"</AcceptServerName>";
++    xml += L"</PeapExtensions>"
++           L"</EapType></Eap></Config></EapHostConfig></EAPConfig></OneX>"
++           L"</security></MSM></WLANProfile>";
++    return xml;
++}
++
++// User credentials blob for WlanSetProfileEapXmlUserData. "DOMAIN\user" is
++// split into LogonDomain + Username; "user@domain" is passed through as-is.
++static std::wstring BuildEnterpriseUserDataXml(const WCHAR* user, const WCHAR* password) {
++    std::wstring u = user ? user : L"";
++    std::wstring domain;
++    size_t bs = u.find(L'\\');
++    if (bs != std::wstring::npos) { domain = u.substr(0, bs); u = u.substr(bs + 1); }
++    std::wstring xml;
++    xml += L"<?xml version=\"1.0\"?>"
++           L"<EapHostUserCredentials xmlns=\"http://www.microsoft.com/provisioning/EapHostUserCredentials\" "
++           L"xmlns:eapCommon=\"http://www.microsoft.com/provisioning/EapCommon\" "
++           L"xmlns:baseEap=\"http://www.microsoft.com/provisioning/BaseEapMethodUserCredentials\">"
++           L"<EapMethod><eapCommon:Type>25</eapCommon:Type><eapCommon:AuthorId>0</eapCommon:AuthorId></EapMethod>"
++           L"<Credentials xmlns:eapUser=\"http://www.microsoft.com/provisioning/EapUserPropertiesV1\" "
++           L"xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" "
++           L"xmlns:baseEap=\"http://www.microsoft.com/provisioning/BaseEapUserPropertiesV1\" "
++           L"xmlns:MsPeap=\"http://www.microsoft.com/provisioning/MsPeapUserPropertiesV1\" "
++           L"xmlns:MsChapV2=\"http://www.microsoft.com/provisioning/MsChapV2UserPropertiesV1\">"
++           L"<baseEap:Eap><baseEap:Type>25</baseEap:Type><MsPeap:EapType>"
++           L"<baseEap:Eap><baseEap:Type>26</baseEap:Type><MsChapV2:EapType>";
++    xml += L"<MsChapV2:Username>" + XmlEscape(u.c_str()) + L"</MsChapV2:Username>";
++    xml += L"<MsChapV2:Password>" + XmlEscape(password) + L"</MsChapV2:Password>";
++    xml += L"<MsChapV2:LogonDomain>" + XmlEscape(domain.c_str()) + L"</MsChapV2:LogonDomain>";
++    xml += L"</MsChapV2:EapType></baseEap:Eap></MsPeap:EapType></baseEap:Eap></Credentials></EapHostUserCredentials>";
++    SecureZeroMemory(&u[0], u.size() * sizeof(WCHAR));
++    return xml;
++}
++
++static void WipeWString(std::wstring& s) {
++    if (!s.empty()) SecureZeroMemory(&s[0], s.size() * sizeof(WCHAR));
++    s.clear();
++}
++
+ static BOOL XmlTagEqualsCI(const WCHAR* xml, const WCHAR* tagName, const WCHAR* expectedValue) {
+     if (!xml || !tagName || !expectedValue) return FALSE;
+     WCHAR openTag[64] = {0};
+@@ -6274,6 +6518,8 @@ static unsigned int __stdcall AsyncConnectThreadProc(void* pParam) {
+         explicit CtxGuard(AsyncConnectContext* c) : ctx_(c) {}
+         ~CtxGuard() {
+             SecureZeroMemory(ctx_->password, sizeof(ctx_->password));
++            SecureZeroMemory(ctx_->entUser, sizeof(ctx_->entUser));
++            SecureZeroMemory(ctx_->entPassword, sizeof(ctx_->entPassword));
+             free(ctx_);
+         }
+     } ctxGuard(ctx);
+@@ -6299,8 +6545,35 @@ static unsigned int __stdcall AsyncConnectThreadProc(void* pParam) {
+ 
+     DWORD dwResult = ERROR_SUCCESS;
+     DWORD dwReason = 0;
+-    
+-    if (ctx->isSecured && !ctx->hasProfile) {
++
++    if (ctx->isEnterprise && !ctx->hasProfile) {
++        // fix2: 802.1X profile + per-user EAP credentials.
++        std::wstring profileXml = BuildEnterpriseProfileXml(ctx->ssid, ctx->authAlgorithm,
++                                                            ctx->cipherAlgorithm, ctx->autoConnect);
++        dwResult = WlanSetProfile(g_Ctx.hWlanClient, &ctx->interfaceGuid,
++            0, profileXml.c_str(), NULL, TRUE, NULL, &dwReason);
++        LogSsidSafe(L"WlanSetProfile (Enterprise/PEAP) for", ctx->ssid);
++        Wh_Log(L"  returned: %lu (reason: %lu), validateServer=%d", dwResult, dwReason, g_EntValidateServer);
++        if (dwResult != ERROR_SUCCESS) {
++            if (ctx->hWndNotify)
++                PostMessageW(ctx->hWndNotify, WM_ASYNC_CONNECT_COMPLETE, 0, (LPARAM)dwResult);
++            return 1;
++        }
++        std::wstring userXml = BuildEnterpriseUserDataXml(ctx->entUser, ctx->entPassword);
++        dwResult = WlanSetProfileEapXmlUserData(g_Ctx.hWlanClient, &ctx->interfaceGuid,
++            ctx->ssid, 0, userXml.c_str(), NULL);
++        WipeWString(userXml);
++        Wh_Log(L"  WlanSetProfileEapXmlUserData returned: %lu (0x%08X)", dwResult, dwResult);
++        if (dwResult != ERROR_SUCCESS) {
++            // Don't leave a credential-less 802.1X profile behind: Windows
++            // would then wait on a prompt that never shows on this setup.
++            WlanDeleteProfile(g_Ctx.hWlanClient, &ctx->interfaceGuid, ctx->ssid, NULL);
++            if (ctx->hWndNotify)
++                PostMessageW(ctx->hWndNotify, WM_ASYNC_CONNECT_COMPLETE, 0, (LPARAM)dwResult);
++            return 1;
++        }
++        ctx->hasProfile = TRUE;
++    } else if (ctx->isSecured && !ctx->hasProfile) {
+         WCHAR xmlProfile[2048] = {0};
+         // Captured on the UI thread in AskForPasswordAndConnect - see the
+         // comment on AsyncConnectContext::autoConnect. Do NOT read
+@@ -6421,7 +6694,20 @@ static BOOL AskForPasswordAndConnect(int index) {
+     ctx->autoConnect = (g_hWndCheckboxConnect && IsWindow(g_hWndCheckboxConnect) &&
+                         SendMessageW(g_hWndCheckboxConnect, BM_GETCHECK, 0, 0) == BST_CHECKED);
+     BOOL needsPassword = (item.isSecured && !item.hasProfile);
+-    if (needsPassword) {
++    ctx->isEnterprise = item.isSecured && IsEnterpriseAuth(item.authAlgorithm);
++    if (needsPassword && ctx->isEnterprise) {
++        // fix2: WPA2-Enterprise - ask for user name + password.
++        if (!PromptNetworkPassword(g_hWndFlyout, ctx->entPassword, ARRAYSIZE(ctx->entPassword),
++                                   ctx->entUser, ARRAYSIZE(ctx->entUser))) {
++            LogSsidSafe(L"User cancelled Enterprise credentials for", ctx->ssid);
++            g_PendingConnectIndex = -1;
++            SecureZeroMemory(ctx->entUser, sizeof(ctx->entUser));
++            SecureZeroMemory(ctx->entPassword, sizeof(ctx->entPassword));
++            free(ctx);
++            return FALSE;
++        }
++        ctx->password[0] = L'\0';
++    } else if (needsPassword) {
+         WCHAR password[65] = {0};
+         if (!PromptNetworkPassword(g_hWndFlyout, password, ARRAYSIZE(password) - 1)) {
+             LogSsidSafe(L"User cancelled password for", ctx->ssid);
+@@ -6472,6 +6758,8 @@ static BOOL AskForPasswordAndConnect(int index) {
+     LeaveCriticalSection(&g_Ctx.csLock);
+     if (resolvedIndex < 0) {
+         SecureZeroMemory(ctx->password, sizeof(ctx->password));
++        SecureZeroMemory(ctx->entUser, sizeof(ctx->entUser));
++        SecureZeroMemory(ctx->entPassword, sizeof(ctx->entPassword));
+         free(ctx);
+         return FALSE;
+     }
+@@ -6500,6 +6788,8 @@ static BOOL AskForPasswordAndConnect(int index) {
+             g_PendingConnectIndex = -1;
+         LeaveCriticalSection(&g_Ctx.csLock);
+         SecureZeroMemory(ctx->password, sizeof(ctx->password));
++        SecureZeroMemory(ctx->entUser, sizeof(ctx->entUser));
++        SecureZeroMemory(ctx->entPassword, sizeof(ctx->entPassword));
+         free(ctx);
+         return FALSE;
+     }
+@@ -6696,9 +6986,20 @@ void CheckConnectionTimeouts() {
+         }
+         return;
+     }
++    BOOL timedOutEnterprise = FALSE;
++    WCHAR timedOutSsid[33] = {0};
++    GUID timedOutIfGuid = {0};
+     if ((now - item->operationStartTime) > CONNECTION_TIMEOUT_MS) {
+         LogSsidSafe(L"Timeout for", item->ssid);
+         Wh_Log(L"  (state=%d)", item->connState);
++        // fix2: an 802.1X attempt that stalls is almost always Windows
++        // waiting for a server-certificate / credential prompt this setup
++        // can't show; remember it so the profile can be dropped below.
++        if (item->isSecured && IsEnterpriseAuth(item->authAlgorithm)) {
++            timedOutEnterprise = TRUE;
++            StringCchCopyW(timedOutSsid, ARRAYSIZE(timedOutSsid), item->ssid);
++            timedOutIfGuid = item->interfaceGuid;
++        }
+         item->connState = CONN_STATE_ERROR;
+         item->operationStartTime = 0;
+         g_PendingConnectIndex = -1;
+@@ -6709,8 +7010,13 @@ void CheckConnectionTimeouts() {
+         doTimeoutMsg = TRUE;
+     }
+     LeaveCriticalSection(&g_Ctx.csLock);
++    if (timedOutEnterprise && g_Ctx.hWlanClient) {
++        WlanDisconnect(g_Ctx.hWlanClient, &timedOutIfGuid, NULL);
++        WlanDeleteProfile(g_Ctx.hWlanClient, &timedOutIfGuid, timedOutSsid, NULL);
++        Wh_Log(L"Enterprise connect timed out for '%s', profile deleted", timedOutSsid);
++    }
+     if (doTimeoutMsg && g_hWndFlyout && IsWindow(g_hWndFlyout)) {
+-        MessageBoxW(g_hWndFlyout, LOC(STR_CONNECTION_TIMEOUT_MSG), 
++        MessageBoxW(g_hWndFlyout, timedOutEnterprise ? EntStr(ENT_FAILED) : LOC(STR_CONNECTION_TIMEOUT_MSG),
+                    LOC(STR_TIMEOUT_ERROR), MB_OK | MB_ICONWARNING);
+         InvalidateRect(g_hWndFlyout, NULL, TRUE);
+         UpdateLayoutGeometry();
+@@ -7553,6 +7859,38 @@ void RecalcArrowRect() {
+     g_rcArrowButton.bottom = labelMidY + btnH/2;
+ }
+ 
++// fix1: UpdateLayoutGeometry runs on every click and every refresh tick.
++// Re-moving / re-texting / re-showing the child controls each time forces
++// them to repaint (visible blink) even when nothing changed, so only touch
++// them when their state actually differs.
++static void MoveChildIfChanged(HWND hChild, int x, int y, int w, int h) {
++    RECT rc;
++    if (GetWindowRect(hChild, &rc)) {
++        MapWindowPoints(HWND_DESKTOP, GetParent(hChild), (LPPOINT)&rc, 2);
++        if (rc.left == x && rc.top == y &&
++            rc.right - rc.left == w && rc.bottom - rc.top == h)
++            return;
++    }
++    MoveWindow(hChild, x, y, w, h, TRUE);
++}
++
++static void SetChildTextIfChanged(HWND hChild, const WCHAR* text) {
++    WCHAR cur[64] = {0};
++    GetWindowTextW(hChild, cur, ARRAYSIZE(cur));
++    if (lstrcmpW(cur, text) != 0)
++        SetWindowTextW(hChild, text);
++}
++
++static void ShowChildIfChanged(HWND hChild, BOOL show) {
++    if ((IsWindowVisible(hChild) != FALSE) != (show != FALSE))
++        ShowWindow(hChild, show ? SW_SHOW : SW_HIDE);
++}
++
++static void EnableChildIfChanged(HWND hChild, BOOL enable) {
++    if ((IsWindowEnabled(hChild) != FALSE) != (enable != FALSE))
++        EnableWindow(hChild, enable);
++}
++
+ void UpdateLayoutGeometry(int scrollbarOffset) {
+     if (!SafeToAccessUI()) return;
+     NetworkStateSnapshot layoutState;
+@@ -7603,15 +7941,15 @@ void UpdateLayoutGeometry(int scrollbarOffset) {
+         if (!isConnected && !isConnecting) {
+             int boxSize = ScaleDpi(13);
+             int chkNativeW = boxSize + ScaleDpi(4);
+-            MoveWindow(g_hWndCheckboxConnect, chkX, chkY, chkNativeW, ScaleDpi(20), TRUE);
+-            ShowWindow(g_hWndCheckboxConnect, SW_SHOW);
++            MoveChildIfChanged(g_hWndCheckboxConnect, chkX, chkY, chkNativeW, ScaleDpi(20));
++            ShowChildIfChanged(g_hWndCheckboxConnect, TRUE);
+             g_rcCheckboxLabel.left   = chkX + boxSize + ScaleDpi(5);
+             g_rcCheckboxLabel.top    = chkY;
+             g_rcCheckboxLabel.right  = chkX + ScaleDpi(160);
+             g_rcCheckboxLabel.bottom = chkY + ScaleDpi(20);
+             g_bShowCheckboxLabel = TRUE;
+         } else {
+-            ShowWindow(g_hWndCheckboxConnect, SW_HIDE);
++            ShowChildIfChanged(g_hWndCheckboxConnect, FALSE);
+             g_bShowCheckboxLabel = FALSE;
+         }
+     }
+@@ -7623,19 +7961,19 @@ void UpdateLayoutGeometry(int scrollbarOffset) {
+         // between them briefly exposed the parent's background (white)
+         // before the button repainted, since MoveWindow uncovers the old
+         // area for one frame. A fixed rect means there's nothing to expose.
+-        MoveWindow(g_hWndButtonConnect, btnX, btnY, ScaleDpi(92), ScaleDpi(22), TRUE);
++        MoveChildIfChanged(g_hWndButtonConnect, btnX, btnY, ScaleDpi(92), ScaleDpi(22));
+         if (isConnecting) {
+-            SetWindowTextW(g_hWndButtonConnect, L"...");
+-            ShowWindow(g_hWndButtonConnect, SW_SHOW);
+-            EnableWindow(g_hWndButtonConnect, FALSE);
++            SetChildTextIfChanged(g_hWndButtonConnect, L"...");
++            ShowChildIfChanged(g_hWndButtonConnect, TRUE);
++            EnableChildIfChanged(g_hWndButtonConnect, FALSE);
+         } else if (isConnected) {
+-            SetWindowTextW(g_hWndButtonConnect, LOC(STR_BTN_DISCONNECT));
+-            ShowWindow(g_hWndButtonConnect, SW_SHOW);
+-            EnableWindow(g_hWndButtonConnect, TRUE);
++            SetChildTextIfChanged(g_hWndButtonConnect, LOC(STR_BTN_DISCONNECT));
++            ShowChildIfChanged(g_hWndButtonConnect, TRUE);
++            EnableChildIfChanged(g_hWndButtonConnect, TRUE);
+         } else {
+-            SetWindowTextW(g_hWndButtonConnect, LOC(STR_BTN_CONNECT));
+-            ShowWindow(g_hWndButtonConnect, SW_SHOW);
+-            EnableWindow(g_hWndButtonConnect, TRUE);
++            SetChildTextIfChanged(g_hWndButtonConnect, LOC(STR_BTN_CONNECT));
++            ShowChildIfChanged(g_hWndButtonConnect, TRUE);
++            EnableChildIfChanged(g_hWndButtonConnect, TRUE);
+         }
+     }
+ }
+@@ -8179,11 +8517,15 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+             WCHAR failedSsid[33] = {0};
+             BOOL havePendingItem = FALSE;
+             BOOL hadProfile = FALSE;
++            BOOL failedIsEnterprise = FALSE;
++            GUID failedIfGuid = {0};
+             EnterCriticalSection(&g_Ctx.csLock);
+             if (g_PendingConnectIndex >= 0 && g_PendingConnectIndex < g_NetworkCount) {
+                 WifiNetworkItem* item = &g_NetworkList[g_PendingConnectIndex];
+                 StringCchCopyW(failedSsid, ARRAYSIZE(failedSsid), item->ssid);
+                 hadProfile = item->hasProfile;
++                failedIsEnterprise = item->isSecured && IsEnterpriseAuth(item->authAlgorithm);
++                failedIfGuid = item->interfaceGuid;
+                 if (isAuthFailure && item->hasProfile)
+                     item->hasProfile = FALSE;
+                 item->connState = CONN_STATE_ERROR;
+@@ -8193,7 +8535,20 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+             }
+             LeaveCriticalSection(&g_Ctx.csLock);
+ 
+-            if (havePendingItem) {
++            if (havePendingItem && failedIsEnterprise && (isAuthFailure || !hadProfile)) {
++                // fix2: 802.1X sign-in failed (wrong credentials, or the
++                // server certificate didn't pass validation). Drop the
++                // profile so the next click asks for credentials again -
++                // otherwise Windows retries the stored ones / waits for a
++                // prompt this setup can't show.
++                Wh_Log(L"Enterprise sign-in failed for '%s' (code 0x%08X), deleting profile",
++                       failedSsid, errorCode);
++                if (g_Ctx.hWlanClient)
++                    WlanDeleteProfile(g_Ctx.hWlanClient, &failedIfGuid, failedSsid, NULL);
++                WCHAR entMsg[512];
++                StringCchPrintfW(entMsg, ARRAYSIZE(entMsg), L"%s\n\n(0x%08X)", EntStr(ENT_FAILED), errorCode);
++                MessageBoxW(hwnd, entMsg, LOC(STR_PWD_FAILED_TITLE), MB_OK | MB_ICONERROR);
++            } else if (havePendingItem) {
+                 if (isAuthFailure && hadProfile) {
+                     Wh_Log(L"Auth failure for '%s' (code 0x%08X) - saved password likely wrong, resetting profile",
+                            failedSsid, errorCode);
+@@ -8307,15 +8662,22 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+         }
+         break;
+     }
+-    case WM_ERASEBKGND: {
+-        HDC hdcErase = (HDC)wParam;
+-        RECT rcClient;
+-        GetClientRect(hwnd, &rcClient);
+-        HBRUSH hBrErase = CreateSolidBrush(GetContentBgColor());
+-        FillRect(hdcErase, &rcClient, hBrErase);
+-        DeleteObject(hBrErase);
++    case WM_ERASEBKGND:
++        // fix1: WM_PAINT renders the whole client area into a back buffer and
++        // BitBlts it in one go, so erasing here first only flashes a blank
++        // frame on every InvalidateRect(..., TRUE). Skip the erase entirely
++        // while the flyout can paint; fall back to a fill otherwise.
++        if (SafeToAccessUI() && hwnd == g_hWndFlyout)
++            return 1;
++        {
++            HDC hdcErase = (HDC)wParam;
++            RECT rcClient;
++            GetClientRect(hwnd, &rcClient);
++            HBRUSH hBrErase = CreateSolidBrush(GetContentBgColor());
++            FillRect(hdcErase, &rcClient, hBrErase);
++            DeleteObject(hBrErase);
++        }
+         return 1;
+-    }
+     case WM_PAINT: {
+         if (!SafeToAccessUI()) break;
+         PAINTSTRUCT ps;
+@@ -8668,11 +9030,14 @@ TextOutW(hdc, ScaleDpi(11), wifiLabelY, LOC(STR_WIFI_HEADER), lstrlenW(LOC(STR_W
+                         SetTextColor(hdc, IsHighContrastActive()
+                             ? ((isSelected || isHovered) ? GetThemedSysColor(COLOR_HIGHLIGHTTEXT) : GetThemedSysColor(COLOR_WINDOWTEXT))
+                             : (IsDarkEffective()) ? GetTextColor() : RGB(0, 0, 0));
++                        // fix1: these offsets were raw pixels while the font
++                        // is DPI-scaled, so at 150-200% the 18px-tall rect cut
++                        // the bold "Connected" text. Scale them like the rest.
+                         RECT rcStatus;
+-                        rcStatus.right  = rcRow.right - 39 - scrollbarOffset;
+-                        rcStatus.left   = rcRow.left + 80;
+-                        rcStatus.top    = rcRow.top + 6 + ROW_TEXT_Y_OFFSET;
+-                        rcStatus.bottom = rcStatus.top + 18;
++                        rcStatus.right  = rcRow.right - ScaleDpi(39) - scrollbarOffset;
++                        rcStatus.left   = rcRow.left + ScaleDpi(80);
++                        rcStatus.top    = rcRow.top + ScaleDpi(6) + ROW_TEXT_Y_OFFSET;
++                        rcStatus.bottom = rcStatus.top + ScaleDpi(20);
+                         DrawTextW(hdc, LOC(STR_CONNECTED_TEXT), -1, &rcStatus,
+                                   DT_RIGHT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                     }
+@@ -8682,10 +9047,10 @@ TextOutW(hdc, ScaleDpi(11), wifiLabelY, LOC(STR_WIFI_HEADER), lstrlenW(LOC(STR_W
+                         const WCHAR* transitionText = (item->connState == CONN_STATE_CONNECTING)
+                             ? LOC(STR_CONNECTING) : LOC(STR_DISCONNECTING);
+                         RECT rcTransition;
+-                        rcTransition.left   = rcRow.left + 10;
+-                        rcTransition.right  = rcRow.right - 10;
+-                        rcTransition.top    = rcRow.top + 24;   
+-                        rcTransition.bottom = rcTransition.top + 18;
++                        rcTransition.left   = rcRow.left + ScaleDpi(10);
++                        rcTransition.right  = rcRow.right - ScaleDpi(10);
++                        rcTransition.top    = rcRow.top + ScaleDpi(24);
++                        rcTransition.bottom = rcTransition.top + ScaleDpi(20);
+                         DrawTextW(hdc, transitionText, -1, &rcTransition,
+                                   DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
+                     }
