@@ -1,5 +1,5 @@
 diff --git a/win7-network-flyout-recreation.wh.cpp b/win7-network-flyout-recreation.wh.cpp
-index f9e4b76..4066d61 100644
+index f9e4b76..0285c34 100644
 --- a/win7-network-flyout-recreation.wh.cpp
 +++ b/win7-network-flyout-recreation.wh.cpp
 @@ -1,14 +1,14 @@
@@ -11,7 +11,7 @@ index f9e4b76..4066d61 100644
 +// @id             win7-network-flyout-recreation-fix
 +// @name           Windows 7 Network Flyout Recreation (HiDPI + flicker fix + Enterprise)
 +// @description    Local fork of babamohammed's 5.2.0: DPI-scaled "Connected"/"Connecting" labels, no flicker when clicking networks/buttons, username/password login for WPA2-Enterprise (PEAP-MSCHAPv2) networks, and crisp genuine Win7 icons (refresh, Home/Public/Work) at high DPI
-+// @version        5.2.0-fix4
++// @version        5.2.0-fix6
  // @author         babamohammed
  // @github         https://github.com/babamohammed2022
  // @include        explorer.exe
@@ -1040,3 +1040,165 @@ index f9e4b76..4066d61 100644
      // against g_netcenterBase/g_netcenterEnd) costs essentially nothing, so
      // when privacy mode is already on at load time there's no reason to
      // defer installing it until SetXMLFromResource_Hook first observes
+@@ -12645,6 +13220,141 @@ static void InstallStartAllBackHooks() {
+ // End 5.2.0 StartAllBack support block
+ // ===========================================================================
+ 
++// ===========================================================================
++// fix5: Windows 7 van.dll tray tooltip ("View Available Networks (Tooltip)")
++// On Classic 7 the network tray icon's hover tooltip comes from the Windows 7
++// van.dll (window class VANUITooltip). Its DirectUI content is DPI-scaled, but
++// van.dll sizes the window width in 96-DPI pixels, so at 200% the lines are cut
++// with an ellipsis. Scale the width it sets (height is already right) and keep
++// the window inside the monitor's work area. Only for that one window class
++// and only when van.dll is the Windows 7 (6.1) build.
++// ===========================================================================
++static int g_vanTooltipScalePct = 100;
++static HWND g_hVanTooltip = NULL;
++static int g_vanTooltipLastOutCx = -1;
++
++static bool IsVanTooltipWindow(HWND h) {
++    if (!h) return false;
++    if (h == g_hVanTooltip) return true;
++    WCHAR cls[32];
++    if (GetClassNameW(h, cls, ARRAYSIZE(cls)) && wcscmp(cls, L"VANUITooltip") == 0) {
++        g_hVanTooltip = h;
++        return true;
++    }
++    return false;
++}
++
++// Returns true (and fills x/cx) when the request should be widened.
++static bool AdjustVanTooltipRect(HWND h, int& x, int y, int& cx) {
++    if (g_vanTooltipScalePct <= 100 || cx <= 0 || !IsVanTooltipWindow(h))
++        return false;
++    // van.dll may echo back the size it read from the window; don't compound.
++    if (cx == g_vanTooltipLastOutCx)
++        return false;
++    int newCx = MulDiv(cx, g_vanTooltipScalePct, 100);
++    POINT pt = { x + cx / 2, y };
++    MONITORINFO mi = { sizeof(mi) };
++    if (GetMonitorInfoW(MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST), &mi)) {
++        if (x + newCx > mi.rcWork.right) x = mi.rcWork.right - newCx;
++        if (x < mi.rcWork.left) x = mi.rcWork.left;
++    }
++    cx = newCx;
++    g_vanTooltipLastOutCx = newCx;
++    return true;
++}
++
++// fix5: van.dll creates the tooltip with WS_THICKFRAME, so DWM (and Aero
++// thick-frame mods) draw a thick resizable-window border around it, unlike
++// every other tray tooltip. Its DirectUI content already paints the themed
++// Tooltip background, so without the frame it matches the other tooltips.
++// Returns true if the style was changed (caller must apply SWP_FRAMECHANGED).
++static bool StripVanTooltipFrame(HWND h) {
++    LONG_PTR style = GetWindowLongPtrW(h, GWL_STYLE);
++    if (!(style & WS_THICKFRAME)) return false;
++    SetWindowLongPtrW(h, GWL_STYLE, style & ~(LONG_PTR)WS_THICKFRAME);
++    LONG_PTR ex = GetWindowLongPtrW(h, GWL_EXSTYLE);
++    if (ex & WS_EX_WINDOWEDGE)
++        SetWindowLongPtrW(h, GWL_EXSTYLE, ex & ~(LONG_PTR)WS_EX_WINDOWEDGE);
++    return true;
++}
++
++static BOOL CALLBACK FindVanTooltipProc(HWND h, LPARAM lp) {
++    DWORD pid = 0;
++    GetWindowThreadProcessId(h, &pid);
++    WCHAR cls[32];
++    if (pid == GetCurrentProcessId() && GetClassNameW(h, cls, ARRAYSIZE(cls)) &&
++        wcscmp(cls, L"VANUITooltip") == 0) {
++        *(HWND*)lp = h;
++        return FALSE;
++    }
++    return TRUE;
++}
++
++static HWND FindOwnVanTooltip() {
++    HWND found = NULL;
++    EnumWindows(FindVanTooltipProc, (LPARAM)&found);
++    return found;
++}
++
++using SetWindowPos_t = BOOL (WINAPI*)(HWND, HWND, int, int, int, int, UINT);
++static SetWindowPos_t SetWindowPos_Orig = nullptr;
++static BOOL WINAPI SetWindowPos_Hook(HWND h, HWND after, int x, int y, int cx, int cy, UINT flags) {
++    if (h && IsVanTooltipWindow(h) && StripVanTooltipFrame(h))
++        flags |= SWP_FRAMECHANGED;
++    if (!(flags & SWP_NOSIZE) && g_vanTooltipScalePct > 100 && IsVanTooltipWindow(h)) {
++        if (flags & SWP_NOMOVE) {
++            RECT rc;
++            if (GetWindowRect(h, &rc)) { x = rc.left; y = rc.top; flags &= ~SWP_NOMOVE; }
++        }
++        if (!(flags & SWP_NOMOVE))
++            AdjustVanTooltipRect(h, x, y, cx);
++    }
++    return SetWindowPos_Orig(h, after, x, y, cx, cy, flags);
++}
++
++using MoveWindow_t = BOOL (WINAPI*)(HWND, int, int, int, int, BOOL);
++static MoveWindow_t MoveWindow_Orig = nullptr;
++static BOOL WINAPI MoveWindow_Hook(HWND h, int x, int y, int cx, int cy, BOOL repaint) {
++    if (h && IsVanTooltipWindow(h) && StripVanTooltipFrame(h))
++        (SetWindowPos_Orig ? SetWindowPos_Orig : SetWindowPos)(h, NULL, 0, 0, 0, 0,
++            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
++    if (g_vanTooltipScalePct > 100)
++        AdjustVanTooltipRect(h, x, y, cx);
++    return MoveWindow_Orig(h, x, y, cx, cy, repaint);
++}
++
++static void InstallVanTooltipDpiHooks() {
++    if (!IsWin7SystemDll(L"van.dll")) return;
++    HDC hdc = GetDC(NULL);
++    int dpi = hdc ? GetDeviceCaps(hdc, LOGPIXELSX) : 96;
++    if (hdc) ReleaseDC(NULL, hdc);
++    if (dpi > 96) g_vanTooltipScalePct = MulDiv(dpi, 100, 96);
++    // Hooks are needed even at 96 DPI to strip the thick frame.
++    WindhawkUtils::SetFunctionHook(SetWindowPos, SetWindowPos_Hook, &SetWindowPos_Orig);
++    WindhawkUtils::SetFunctionHook(MoveWindow, MoveWindow_Hook, &MoveWindow_Orig);
++    // The tooltip window usually already exists (created with the tray icon).
++    if (HWND hTip = FindOwnVanTooltip()) {
++        g_hVanTooltip = hTip;
++        if (StripVanTooltipFrame(hTip))
++            SetWindowPos(hTip, NULL, 0, 0, 0, 0,
++                SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
++    }
++    Wh_Log(L"van.dll tooltip hooks installed (%d%%)", g_vanTooltipScalePct);
++}
++
++// Put the original frame back when the mod is unloaded.
++static void RestoreVanTooltipFrame() {
++    HWND hTip = (g_hVanTooltip && IsWindow(g_hVanTooltip)) ? g_hVanTooltip : FindOwnVanTooltip();
++    if (!hTip) return;
++    LONG_PTR style = GetWindowLongPtrW(hTip, GWL_STYLE);
++    if (style & WS_THICKFRAME) return;
++    SetWindowLongPtrW(hTip, GWL_STYLE, style | WS_THICKFRAME);
++    SetWindowLongPtrW(hTip, GWL_EXSTYLE, GetWindowLongPtrW(hTip, GWL_EXSTYLE) | WS_EX_WINDOWEDGE);
++    // Bypass SetWindowPos_Hook, which would strip the frame straight away.
++    (SetWindowPos_Orig ? SetWindowPos_Orig : SetWindowPos)(hTip, NULL, 0, 0, 0, 0,
++        SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
++}
++
+ BOOL Wh_ModInit() {
+     Wh_Log(L"=== Wh_ModInit ===");
+     DetectWindowsVersion();
+@@ -12671,6 +13381,9 @@ BOOL Wh_ModInit() {
+     // 5.2.0: StartAllBack support hooks, Explorer host only.
+     if (g_IsExplorerHost)
+         InstallStartAllBackHooks();
++    // fix5: Windows 7 van.dll tray tooltip width at high DPI.
++    if (g_IsExplorerHost)
++        InstallVanTooltipDpiHooks();
+ 
+     // Win7NetworkCenterLinks hooks dui70.dll/LoadImageW process-wide for a
+     // Control Panel page that RetroBar.exe can never host; skip it there.
+@@ -12780,6 +13493,9 @@ void Wh_ModSettingsChanged() {
+ }
+ 
+ void Wh_ModUninit() {
++    // fix5: give the van.dll tray tooltip its original frame back.
++    if (g_IsExplorerHost && SetWindowPos_Orig)
++        RestoreVanTooltipFrame();
+     // Guards against Wh_ModUninit itself being re-entered/called twice.
+     // SafeCleanup() used to double as this guard via g_Ctx.isUninitializing,
+     // but that flag is now set unconditionally at the very top of this
