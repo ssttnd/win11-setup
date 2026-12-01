@@ -1,4 +1,4 @@
-// AcerPowerMode: замена Acer Sense (только режимы питания) для Acer Swift X 14.
+﻿// AcerPowerMode: замена Acer Sense (только режимы питания) для Acer Swift X 14.
 // Fn+F циклически меняет режим, показывает OSD; режим не зависит от питания от сети/батареи.
 using System;
 using System.Drawing;
@@ -229,6 +229,7 @@ class App : ApplicationContext
     NotifyIcon tray = new NotifyIcon();
     SynchronizationContext ui;
     System.Windows.Forms.Timer guard = new System.Windows.Forms.Timer();
+    readonly System.Windows.Forms.Timer reapplyTimer = new System.Windows.Forms.Timer { Interval = 1500 };
     ManagementEventWatcher acWatch;
 
     public App()
@@ -251,9 +252,10 @@ class App : ApplicationContext
         tray.MouseClick += (s, e) => { if (e.Button == MouseButtons.Left) Next(); };
 
         Hook.Start(() => ui.Post(_ => Next(), null));
+        reapplyTimer.Tick += (s, e) => { reapplyTimer.Stop(); ReapplyAll(); };
 
         // смена питания: прошивка может сбросить режим — возвращаем выбранный
-        SystemEvents.PowerModeChanged += (s, e) => { if (e.Mode == PowerModes.StatusChange || e.Mode == PowerModes.Resume) ReapplySoon(); };
+        SystemEvents.PowerModeChanged += (s, e) => { if (e.Mode == PowerModes.StatusChange || e.Mode == PowerModes.Resume) ui.Post(_ => ReapplySoon(), null); };
         try
         {
             acWatch = new ManagementEventWatcher(new ManagementScope(@"root\wmi"), new EventQuery("SELECT * FROM APGeEvent"));
@@ -290,9 +292,8 @@ class App : ApplicationContext
     static void Work(Action a) { ThreadPool.QueueUserWorkItem(_ => { lock (workLock) { try { a(); } catch { } } }); }
     void ReapplySoon()
     {
-        var t = new System.Windows.Forms.Timer { Interval = 1500 };
-        t.Tick += (s, e) => { t.Stop(); t.Dispose(); ReapplyAll(); };
-        t.Start();
+        reapplyTimer.Stop();
+        reapplyTimer.Start();
     }
     void Enforce()
     {
