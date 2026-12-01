@@ -2,12 +2,12 @@
 // @id              win7-battery-flyout-brightness
 // @name            Win7 Battery Flyout Brightness
 // @description     Adds a Windows 7 style "Screen brightness" slider and an "Enable adaptive brightness" checkbox to the legacy battery flyout
-// @version         1.0.0
+// @version         1.1.0
 // @author          ssttnd
 // @github          https://github.com/ssttnd
 // @include         explorer.exe
 // @architecture    x86-64
-// @compilerOptions -lcomctl32 -lgdi32 -luxtheme -lgdiplus -lole32 -loleaut32 -lwbemuuid -lpowrprof
+// @compilerOptions -lcomctl32 -lgdi32 -luxtheme -lgdiplus -lole32 -loleaut32 -lwbemuuid -lpowrprof -lpropsys
 // ==/WindhawkMod==
 
 // ==WindhawkModSettings==
@@ -64,6 +64,8 @@ Requires the legacy battery flyout (`stobject.dll` + `BatMeter.dll`), e.g. a Win
 #include <vssym32.h>
 #include <powrprof.h>
 #include <tlhelp32.h>
+#include <sensorsapi.h>
+#include <propvarutil.h>
 #include <wbemidl.h>
 #include <gdiplus.h>
 
@@ -499,12 +501,140 @@ static void PostBrightness(bool ok, int value) {
     if (panel) PostMessageW(panel, WM_APP_BRIGHTNESS, ok ? 1 : 0, value);
 }
 
+// ---------------------------------------------------------------------------
+// Own adaptive brightness. On this kind of setup Windows' ALS-driven brightness
+// (SensrSvc) doesn't react to the sensor, so when "Enable adaptive brightness" is on
+// the mod follows the ambient light sensor itself (Sensor API, Windows 7 era).
+// ---------------------------------------------------------------------------
+
+static int ReadAdaptiveBrightness();
+
+static const CLSID kClsidSensorManager = {
+    0x77a1c827, 0xfcd2, 0x4689, {0x89, 0x15, 0x9d, 0x61, 0x3c, 0xc5, 0xfa, 0x3e}};
+static const GUID kSensorTypeAmbientLight = {
+    0x97f115c8, 0x599a, 0x4153, {0x88, 0x94, 0xd2, 0xd1, 0x28, 0x99, 0x91, 0x8a}};
+static const PROPERTYKEY kSensorLux = {
+    {0xe4c77ce2, 0xdcb7, 0x46e9, {0x84, 0x39, 0x4f, 0xec, 0x54, 0x88, 0x33, 0xa6}}, 2};
+
+struct AlsState {
+    ISensorManager* mgr = nullptr;
+    ISensor* sensor = nullptr;
+    double smoothLux = -1;
+    DWORD lastTry = 0;
+
+    bool Open() {
+        if (sensor) return true;
+        if (GetTickCount() - lastTry < 30000 && lastTry) return false;
+        lastTry = GetTickCount();
+        if (!mgr && FAILED(CoCreateInstance(kClsidSensorManager, nullptr, CLSCTX_INPROC_SERVER,
+                                            __uuidof(ISensorManager), (void**)&mgr))) {
+            mgr = nullptr;
+            return false;
+        }
+        ISensorCollection* coll = nullptr;
+        if (FAILED(mgr->GetSensorsByType(kSensorTypeAmbientLight, &coll)) || !coll) return false;
+        ULONG n = 0;
+        coll->GetCount(&n);
+        if (n) coll->GetAt(0, &sensor);
+        coll->Release();
+        return sensor != nullptr;
+    }
+
+    // Returns lux or -1.
+    double Read() {
+        if (!Open()) return -1;
+        ISensorDataReport* rep = nullptr;
+        if (FAILED(sensor->GetData(&rep)) || !rep) {
+            sensor->Release();
+            sensor = nullptr;
+            return -1;
+        }
+        PROPVARIANT pv;
+        PropVariantInit(&pv);
+        double lux = -1;
+        if (SUCCEEDED(rep->GetSensorValue(kSensorLux, &pv))) {
+            if (pv.vt == VT_R4) lux = pv.fltVal;
+            else if (pv.vt == VT_R8) lux = pv.dblVal;
+            else if (pv.vt == VT_UI4) lux = pv.ulVal;
+        }
+        PropVariantClear(&pv);
+        rep->Release();
+        return lux;
+    }
+
+    void Release() {
+        if (sensor) sensor->Release();
+        if (mgr) mgr->Release();
+        sensor = nullptr;
+        mgr = nullptr;
+    }
+};
+
+// Brightness for an ambient light level. The sensor sits behind the bezel glass and
+// reads low (~35 lux in a lit room), so the curve is shifted up accordingly.
+static int BrightnessForLux(double lux) {
+    double b = 25.0 + 30.0 * log10(lux + 1.0);
+    return b < 10 ? 10 : b > 100 ? 100 : (int)(b + 0.5);
+}
+
+#ifndef DEVICE_NOTIFY_CALLBACK
+#define DEVICE_NOTIFY_CALLBACK 2
+typedef ULONG(CALLBACK* PDEVICE_NOTIFY_CALLBACK_ROUTINE_W7B)(PVOID, ULONG, PVOID);
+typedef struct {
+    PDEVICE_NOTIFY_CALLBACK_ROUTINE_W7B Callback;
+    PVOID Context;
+} DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS;
+#endif
+
+// Adaptive on/off, kept current by a power-setting notification (no polling).
+static std::atomic<int> g_adaptiveOn{-1};
+static HPOWERNOTIFY g_hPowerNotify;
+
+static ULONG CALLBACK PowerSettingCallback(PVOID, ULONG type, PVOID) {
+    if (type == PBT_POWERSETTINGCHANGE) {
+        g_adaptiveOn = ReadAdaptiveBrightness() == 1 ? 1 : 0;
+        if (g_hWorkerEvent) SetEvent(g_hWorkerEvent);
+    }
+    return 0;
+}
+
+static void AdaptiveTick(WmiState& wmi, AlsState& als) {
+    if (g_adaptiveOn != 1) {
+        als.smoothLux = -1;
+        return;
+    }
+    double lux = als.Read();    if (lux < 0) return;
+    als.smoothLux = als.smoothLux < 0 ? lux : als.smoothLux * 0.7 + lux * 0.3;
+    int target = BrightnessForLux(als.smoothLux);
+    int cur = g_cachedBrightness;
+    if (cur < 0) {
+        cur = wmi.Read();
+        if (cur < 0) return;
+        g_cachedBrightness = cur;
+    }
+    int diff = target - cur;
+    if (diff > -4 && diff < 4) return;  // hysteresis
+    int step = diff > 0 ? std::min(diff, 4) : std::max(diff, -4);  // smooth ramp
+    int next = cur + step;
+    if (wmi.Set(next)) {
+        g_cachedBrightness = next;
+        PostBrightness(true, next);
+    }
+}
+
 static DWORD WINAPI WorkerThread(LPVOID) {
     CoInitializeEx(nullptr, COINIT_MULTITHREADED);
     WmiState wmi;
+    AlsState als;
     while (!g_workerStop) {
-        WaitForSingleObject(g_hWorkerEvent, INFINITE);
+        // Sleeps until something happens; only while adaptive brightness is on does it
+        // wake every 1.5 s to read the light sensor.
+        DWORD w = WaitForSingleObject(g_hWorkerEvent, g_adaptiveOn == 1 ? 1500 : INFINITE);
         if (g_workerStop) break;
+        if (w == WAIT_TIMEOUT) {
+            AdaptiveTick(wmi, als);
+            continue;
+        }
         for (;;) {
             int set = g_setRequest.exchange(-1);
             if (set >= 0) {
@@ -530,6 +660,7 @@ static DWORD WINAPI WorkerThread(LPVOID) {
             break;
         }
     }
+    als.Release();
     wmi.Release();
     CoUninitialize();
     return 0;
@@ -1425,6 +1556,11 @@ BOOL Wh_ModInit() {
     g_hWorkerEvent = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     g_hWorker = CreateThread(nullptr, 0, WorkerThread, nullptr, 0, nullptr);
     RequestRead();  // warm up WMI + cache
+
+    g_adaptiveOn = ReadAdaptiveBrightness() == 1;
+    DEVICE_NOTIFY_SUBSCRIBE_PARAMETERS dn = {PowerSettingCallback, nullptr};
+    PowerSettingRegisterNotification(&kGuidAdaptiveBrightness, DEVICE_NOTIFY_CALLBACK, &dn,
+                                     (PHPOWERNOTIFY)&g_hPowerNotify);
     return TRUE;
 }
 
@@ -1442,6 +1578,10 @@ void Wh_ModUninit() {
     g_hFlyout = nullptr;
     g_spacer = nullptr;
 
+    if (g_hPowerNotify) {
+        PowerSettingUnregisterNotification(g_hPowerNotify);
+        g_hPowerNotify = nullptr;
+    }
     g_workerStop = true;
     if (g_hWorkerEvent) SetEvent(g_hWorkerEvent);
     if (g_hWorker) {
