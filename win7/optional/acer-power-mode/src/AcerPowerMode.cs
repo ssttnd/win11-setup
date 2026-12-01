@@ -372,11 +372,11 @@ static class Ec
     }
 }
 
-// «Тихий вентилятор» для Silent: держит уровень вентилятора (EC 0x55) на 0/1, пока не жарко.
-// 0x58 = температура CPU, 0x59 = GPU. Выше 75 °C управление полностью возвращается плате.
+// FanGuard hands control back to the firmware at the active mode's temperature limit.
 static class FanGuard
 {
-    const byte LEVEL = 0x55, CPU_T = 0x58, GPU_T = 0x59;
+    const byte CPU_T = 0x58, GPU_T = 0x59;
+    const int FakeTemperature = 35, MaxPlausibleTemperature = 110;
     public static volatile int Rpm = -1, Temp = -1;
     [DllImport("winmm.dll")] static extern uint timeBeginPeriod(uint ms);
     // Пороги по режимам: до «resume» вентиляторы стоят, с «release» плата охлаждает по своей кривой режима.
@@ -386,6 +386,20 @@ static class FanGuard
         else if (mode == Acer.Balanced) { release = 65; resume = 57; }
         else { release = 70; resume = 62; }
     }
+    // A single out-of-range EC byte is noise. Repeated invalid readings fail open.
+    // Our own override is not a fresh sample and does not break the sequence.
+    private static bool TryAcceptTemperature(int sample, bool allowZero, ref int invalidSamples)
+    {
+        if (sample == FakeTemperature) return false;
+        if (sample > MaxPlausibleTemperature || (sample == 0 && !allowZero))
+        {
+            if (invalidSamples < 2) invalidSamples++;
+            return false;
+        }
+        invalidSamples = 0;
+        return true;
+    }
+
     public static void Start(Func<int> currentMode)
     {
         var th = new Thread(() =>
@@ -396,10 +410,10 @@ static class FanGuard
             // (0x58 CPU, 0x59 GPU) «35 °C» — плата плавно глушит вентилятор сама, без рывков.
             // Плата раз в ~5 с записывает туда настоящую температуру: ловим это значение и используем для защиты.
             // Защита: настоящая ≥ 70 °C или нет свежих данных > 20 с — перестаём подменять, плата видит реальную температуру.
-            const int FAKE = 35;
             timeBeginPeriod(1);
             Thread.CurrentThread.Priority = ThreadPriority.AboveNormal;
             bool faking = false; int realCpu = 0, realGpu = 0;
+            int invalidCpu = 0, invalidGpu = 0;
             var sw = System.Diagnostics.Stopwatch.StartNew(); long lastReal = 0, nextStat = 60000;
             while (true)
             {
@@ -407,16 +421,26 @@ static class FanGuard
                 {
                     int HOT, COOL; Limits(currentMode(), out HOT, out COOL);
                     int c = Ec.Read(CPU_T), g = Ec.Read(GPU_T);
-                    if (c != FAKE) { realCpu = c; lastReal = sw.ElapsedMilliseconds; }
-                    if (g != FAKE && g != 0) realGpu = g; else if (g == 0) realGpu = 0;
+                    if (TryAcceptTemperature(c, false, ref invalidCpu)) { realCpu = c; lastReal = sw.ElapsedMilliseconds; }
+                    if (TryAcceptTemperature(g, true, ref invalidGpu)) realGpu = g;
                     Temp = Math.Max(realCpu, realGpu);
                     bool stale = sw.ElapsedMilliseconds - lastReal > 20000;
-                    if (faking && (Temp >= HOT || stale)) { faking = false; App.Log("FanGuard: release, real temp " + Temp + (stale ? " (no fresh data)" : "")); }
-                    else if (!faking && Temp > 0 && Temp <= COOL && !stale) { faking = true; App.Log("FanGuard: fan off, real temp " + Temp); }
+                    bool invalid = invalidCpu >= 2 || invalidGpu >= 2;
+                    if (faking && (Temp >= HOT || stale || invalid))
+                    {
+                        faking = false;
+                        string reason = invalid ? " (repeated invalid EC readings)" : stale ? " (no fresh data)" : "";
+                        App.Log("FanGuard: release, real temp " + Temp + reason);
+                    }
+                    else if (!faking && Temp > 0 && Temp <= COOL && !stale && invalidCpu == 0 && invalidGpu == 0)
+                    {
+                        faking = true;
+                        App.Log("FanGuard: fan off, real temp " + Temp);
+                    }
                     if (faking)
                     {
-                        if (c != FAKE) Ec.Write(CPU_T, FAKE);
-                        if (g > FAKE) Ec.Write(GPU_T, FAKE);
+                        if (c != FakeTemperature) Ec.Write(CPU_T, FakeTemperature);
+                        if (g > FakeTemperature) Ec.Write(GPU_T, FakeTemperature);
                     }
                     if (sw.ElapsedMilliseconds >= nextStat)
                     {

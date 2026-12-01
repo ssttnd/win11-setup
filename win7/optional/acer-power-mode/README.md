@@ -32,7 +32,7 @@ The firmware stops the fans by itself when the temperature drops below about 40 
 | Performance | 52 °C | 60 °C |
 
 - The EC writes the real CPU temperature into `0x58` about every 5 s. The app catches that value and re-writes 35 °C within about 2 ms.
-- **Safety:** the app stops faking the temperature at the mode's limit from the table above, or when no fresh reading has arrived for 20 s. The EC then cools the laptop normally. Faking resumes once the real temperature drops back to the "fans off" value.
+- **Safety:** the app ignores a single out-of-range reading, such as 129 or 198 °C. The EC takes over immediately at the mode's temperature limit, after two consecutive invalid readings from either sensor, or after 20 s without a fresh CPU reading. Faking resumes once valid readings put the temperature at or below the "fans off" value.
 - EC access goes through [PawnIO](https://pawnio.eu) (signed open-source driver) with its `LpcACPIEC` module, which only allows ports `0x62` and `0x66`. `install.ps1` downloads both from GitHub and checks their SHA-256 hashes.
 - Without PawnIO everything else still works; Silent then only limits the CPU.
 
