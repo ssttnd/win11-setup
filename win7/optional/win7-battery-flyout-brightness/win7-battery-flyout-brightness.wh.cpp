@@ -2,7 +2,7 @@
 // @id              win7-battery-flyout-brightness
 // @name            Win7 Battery Flyout Brightness
 // @description     Adds a Windows 7 style "Screen brightness" slider and an "Enable adaptive brightness" checkbox to the legacy battery flyout
-// @version         1.2.1
+// @version         1.2.2
 // @author          ssttnd
 // @github          https://github.com/ssttnd
 // @include         explorer.exe
@@ -190,7 +190,18 @@ static HRESULT(WINAPI* pSetContentString)(void* pThis, LPCWSTR s);
 // While charging: "39%, 3h 15m remaining" (time until full) instead of stobject's text.
 static bool GetChargingText(WCHAR* buf, size_t cch) {
     SYSTEM_POWER_STATUS sps = {};
-    if (!GetSystemPowerStatus(&sps) || sps.BatteryFlag == 255 || !(sps.BatteryFlag & 8)) return false;
+    if (!GetSystemPowerStatus(&sps) || sps.BatteryFlag == 255) return false;
+    if (!(sps.BatteryFlag & 8)) {
+        // Discharging: Windows' own estimate of the time left.
+        if (sps.ACLineStatus == 1 || sps.BatteryLifeTime == (DWORD)-1 || sps.BatteryLifePercent > 100) return false;
+        DWORD m = (sps.BatteryLifeTime + 30) / 60;
+        if (m == 0) return false;
+        if (m >= 60)
+            swprintf_s(buf, cch, L"%u%%, %uh %um remaining", sps.BatteryLifePercent, m / 60, m % 60);
+        else
+            swprintf_s(buf, cch, L"%u%%, %um remaining", sps.BatteryLifePercent, m);
+        return true;
+    }
     SYSTEM_BATTERY_STATE bs = {};
     if (CallNtPowerInformation(SystemBatteryState, nullptr, 0, &bs, sizeof(bs)) != 0) return false;
     long rate = (long)bs.Rate;   // mW, > 0 while charging
@@ -1316,7 +1327,9 @@ static LRESULT CALLBACK HeaderWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
             RECT r2 = {0, y + tm.tmHeight + gap, rc.right, y + tm.tmHeight * 2 + gap};
             SelectObject(hdc, body);
             WCHAR fallback[64] = L"";
-            if (!g_statusText[0]) {
+            if (GetChargingText(fallback, ARRAYSIZE(fallback))) {
+                wcsncpy_s(g_statusText, fallback, _TRUNCATE);   // always fresh on repaint
+            } else if (!g_statusText[0]) {
                 SYSTEM_POWER_STATUS sps = {};
                 if (GetSystemPowerStatus(&sps) && sps.BatteryLifePercent <= 100)
                     swprintf_s(fallback, L"%u%% remaining", sps.BatteryLifePercent);
@@ -1341,7 +1354,7 @@ static LRESULT CALLBACK HeaderWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM
 
 static void PlaceChild(HWND* phwnd, LPCWSTR cls, DWORD style, void* el) {
     RECT rc;
-    if (!GetElementRect(el, &rc)) {
+    bool okRect = GetElementRect(el, &rc);    if (!okRect) {
         if (*phwnd && IsWindowVisible(*phwnd)) ShowWindow(*phwnd, SW_HIDE);
         return;
     }
@@ -1812,8 +1825,12 @@ void Wh_ModAfterInit() {
 
 void Wh_ModUninit() {
     Wh_Log(L"Uninit");
-    if (g_hPanel && IsWindow(g_hPanel)) SendMessageW(g_hPanel, WM_APP_DESTROYPANEL, 0, 0);
-    if (g_hHeader && IsWindow(g_hHeader)) SendMessageW(g_hHeader, WM_APP_DESTROYPANEL, 0, 0);
+    // Never block Explorer's UI thread on unload: bounded waits only.
+    DWORD_PTR res;
+    if (g_hPanel && IsWindow(g_hPanel))
+        SendMessageTimeoutW(g_hPanel, WM_APP_DESTROYPANEL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &res);
+    if (g_hHeader && IsWindow(g_hHeader))
+        SendMessageTimeoutW(g_hHeader, WM_APP_DESTROYPANEL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &res);
     g_hHeader = nullptr;
     g_headEl = nullptr;
     g_hPanel = nullptr;
