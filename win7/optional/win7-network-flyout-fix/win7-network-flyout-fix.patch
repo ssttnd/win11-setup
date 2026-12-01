@@ -1,5 +1,5 @@
 diff --git a/win7-network-flyout-recreation.wh.cpp b/win7-network-flyout-recreation.wh.cpp
-index 8d16b3b..fdf8153 100644
+index 8d16b3b..99502bb 100644
 --- a/win7-network-flyout-recreation.wh.cpp
 +++ b/win7-network-flyout-recreation.wh.cpp
 @@ -1,14 +1,14 @@
@@ -11,7 +11,7 @@ index 8d16b3b..fdf8153 100644
 +// @id             win7-network-flyout-recreation-fix
 +// @name           Windows 7 Network Flyout Recreation (HiDPI + flicker fix + Enterprise)
 +// @description    Local fork of babamohammed's 5.2.0: DPI-scaled "Connected"/"Connecting" labels, no flicker when clicking networks/buttons, username/password login for WPA2-Enterprise (PEAP-MSCHAPv2) networks, and crisp genuine Win7 icons (refresh, Home/Public/Work) at high DPI
-+// @version        5.2.0-fix8
++// @version        5.2.0-fix9
  // @author         babamohammed
  // @github         https://github.com/babamohammed2022
  // @include        explorer.exe
@@ -143,6 +143,15 @@ index 8d16b3b..fdf8153 100644
  static const WCHAR* SignalQualityToString(ULONG quality) {
      if (quality > 80) return LOC(STR_SIG_EXCELLENT);
      if (quality > 60) return LOC(STR_SIG_GOOD);
+@@ -3733,7 +3810,7 @@ static BOOL XmlTagEqualsCI(const WCHAR* xml, const WCHAR* tagName, const WCHAR*
+ static BOOL ProfileSecurityMatches(const WCHAR* profileXml, DOT11_AUTH_ALGORITHM authAlgorithm, DOT11_CIPHER_ALGORITHM cipherAlgorithm);
+ LRESULT CALLBACK ToolbarWndProc(HWND hWnd, UINT msg, WPARAM wParam, LPARAM lParam, DWORD_PTR uIdSubclass);
+ void RefreshWifiData(HANDLE hClient);
+-void UpdateLayoutGeometry(int scrollbarOffset = 0);
++void UpdateLayoutGeometry();
+ void ConnectToNetwork(int index);
+ void DisconnectFromNetwork(int index);
+ void CheckConnectionTimeouts(void);
 @@ -3898,6 +3975,136 @@ static HICON CreateIconFromBase64PNG(const WCHAR* base64Str, int targetWidth = 0
      return hIcon;
  }
@@ -678,25 +687,28 @@ index 8d16b3b..fdf8153 100644
              free(ctx_);
          }
      } ctxGuard(ctx);
-@@ -6299,8 +6714,35 @@ static unsigned int __stdcall AsyncConnectThreadProc(void* pParam) {
+@@ -6299,8 +6714,39 @@ static unsigned int __stdcall AsyncConnectThreadProc(void* pParam) {
  
      DWORD dwResult = ERROR_SUCCESS;
      DWORD dwReason = 0;
 -    
 -    if (ctx->isSecured && !ctx->hasProfile) {
 +
-+    if (ctx->isEnterprise && !ctx->hasProfile) {
-+        // fix2: 802.1X profile + per-user EAP credentials.
-+        std::wstring profileXml = BuildEnterpriseProfileXml(ctx->ssid, ctx->authAlgorithm,
-+                                                            ctx->cipherAlgorithm, ctx->autoConnect);
-+        dwResult = WlanSetProfile(g_Ctx.hWlanClient, &ctx->interfaceGuid,
-+            0, profileXml.c_str(), NULL, TRUE, NULL, &dwReason);
-+        LogSsidSafe(L"WlanSetProfile (Enterprise/PEAP) for", ctx->ssid);
-+        Wh_Log(L"  returned: %lu (reason: %lu), validateServer=%d", dwResult, dwReason, g_EntValidateServer);
-+        if (dwResult != ERROR_SUCCESS) {
-+            if (ctx->hWndNotify)
-+                PostMessageW(ctx->hWndNotify, WM_ASYNC_CONNECT_COMPLETE, 0, (LPARAM)dwResult);
-+            return 1;
++    if (ctx->isEnterprise && ctx->entUser[0]) {
++        const BOOL createProfile = !ctx->hasProfile;
++        if (createProfile) {
++            // Create a profile only when there is no saved PEAP configuration.
++            std::wstring profileXml = BuildEnterpriseProfileXml(ctx->ssid, ctx->authAlgorithm,
++                                                                ctx->cipherAlgorithm, ctx->autoConnect);
++            dwResult = WlanSetProfile(g_Ctx.hWlanClient, &ctx->interfaceGuid,
++                0, profileXml.c_str(), NULL, TRUE, NULL, &dwReason);
++            LogSsidSafe(L"WlanSetProfile (Enterprise/PEAP) for", ctx->ssid);
++            Wh_Log(L"  returned: %lu (reason: %lu), validateServer=%d", dwResult, dwReason, g_EntValidateServer);
++            if (dwResult != ERROR_SUCCESS) {
++                if (ctx->hWndNotify)
++                    PostMessageW(ctx->hWndNotify, WM_ASYNC_CONNECT_COMPLETE, 0, (LPARAM)dwResult);
++                return 1;
++            }
 +        }
 +        std::wstring userXml = BuildEnterpriseUserDataXml(ctx->entUser, ctx->entPassword);
 +        dwResult = WlanSetProfileEapXmlUserData(g_Ctx.hWlanClient, &ctx->interfaceGuid,
@@ -706,7 +718,8 @@ index 8d16b3b..fdf8153 100644
 +        if (dwResult != ERROR_SUCCESS) {
 +            // Don't leave a credential-less 802.1X profile behind: Windows
 +            // would then wait on a prompt that never shows on this setup.
-+            WlanDeleteProfile(g_Ctx.hWlanClient, &ctx->interfaceGuid, ctx->ssid, NULL);
++            if (createProfile)
++                WlanDeleteProfile(g_Ctx.hWlanClient, &ctx->interfaceGuid, ctx->ssid, NULL);
 +            if (ctx->hWndNotify)
 +                PostMessageW(ctx->hWndNotify, WM_ASYNC_CONNECT_COMPLETE, 0, (LPARAM)dwResult);
 +            return 1;
@@ -716,13 +729,26 @@ index 8d16b3b..fdf8153 100644
          WCHAR xmlProfile[2048] = {0};
          // Captured on the UI thread in AskForPasswordAndConnect - see the
          // comment on AsyncConnectContext::autoConnect. Do NOT read
-@@ -6421,7 +6863,20 @@ static BOOL AskForPasswordAndConnect(int index) {
+@@ -6420,8 +6866,32 @@ static BOOL AskForPasswordAndConnect(int index) {
+     // be alive - see the comment on AsyncConnectContext::autoConnect.
      ctx->autoConnect = (g_hWndCheckboxConnect && IsWindow(g_hWndCheckboxConnect) &&
                          SendMessageW(g_hWndCheckboxConnect, BM_GETCHECK, 0, 0) == BST_CHECKED);
-     BOOL needsPassword = (item.isSecured && !item.hasProfile);
+-    BOOL needsPassword = (item.isSecured && !item.hasProfile);
 -    if (needsPassword) {
 +    ctx->isEnterprise = item.isSecured && IsEnterpriseAuth(item.authAlgorithm);
-+    if (needsPassword && ctx->isEnterprise) {
++    BOOL savedPeapPasswordProfile = FALSE;
++    if (ctx->isEnterprise) {
++        LPWSTR profileXml = NULL;
++        if (WlanGetProfile(g_Ctx.hWlanClient, &ctx->interfaceGuid, ctx->ssid,
++                           NULL, &profileXml, NULL, NULL) == ERROR_SUCCESS) {
++            savedPeapPasswordProfile = wcsstr(profileXml, L"MsPeapConnectionPropertiesV1") &&
++                                       wcsstr(profileXml, L"MsChapV2ConnectionPropertiesV1");
++            WlanFreeMemory(profileXml);
++            if (savedPeapPasswordProfile) ctx->hasProfile = TRUE;
++        }
++    }
++    const BOOL needsPassword = item.isSecured && !ctx->hasProfile;
++    if (ctx->isEnterprise && (needsPassword || savedPeapPasswordProfile)) {
 +        // fix2: WPA2-Enterprise - ask for user name + password.
 +        if (!PromptNetworkPassword(g_hWndFlyout, ctx->entPassword, ARRAYSIZE(ctx->entPassword),
 +                                   ctx->entUser, ARRAYSIZE(ctx->entUser))) {
@@ -738,7 +764,7 @@ index 8d16b3b..fdf8153 100644
          WCHAR password[65] = {0};
          if (!PromptNetworkPassword(g_hWndFlyout, password, ARRAYSIZE(password) - 1)) {
              LogSsidSafe(L"User cancelled password for", ctx->ssid);
-@@ -6468,10 +6923,13 @@ static BOOL AskForPasswordAndConnect(int index) {
+@@ -6468,10 +6938,13 @@ static BOOL AskForPasswordAndConnect(int index) {
          g_NetworkList[resolvedIndex].connState = CONN_STATE_CONNECTING;
          g_NetworkList[resolvedIndex].operationStartTime = GetTickCount();
          g_PendingConnectIndex = resolvedIndex;
@@ -752,7 +778,7 @@ index 8d16b3b..fdf8153 100644
          free(ctx);
          return FALSE;
      }
-@@ -6500,6 +6958,8 @@ static BOOL AskForPasswordAndConnect(int index) {
+@@ -6500,6 +6973,8 @@ static BOOL AskForPasswordAndConnect(int index) {
              g_PendingConnectIndex = -1;
          LeaveCriticalSection(&g_Ctx.csLock);
          SecureZeroMemory(ctx->password, sizeof(ctx->password));
@@ -761,7 +787,7 @@ index 8d16b3b..fdf8153 100644
          free(ctx);
          return FALSE;
      }
-@@ -6696,9 +7156,22 @@ void CheckConnectionTimeouts() {
+@@ -6696,9 +7171,22 @@ void CheckConnectionTimeouts() {
          }
          return;
      }
@@ -784,7 +810,7 @@ index 8d16b3b..fdf8153 100644
          item->connState = CONN_STATE_ERROR;
          item->operationStartTime = 0;
          g_PendingConnectIndex = -1;
-@@ -6709,8 +7182,13 @@ void CheckConnectionTimeouts() {
+@@ -6709,8 +7197,13 @@ void CheckConnectionTimeouts() {
          doTimeoutMsg = TRUE;
      }
      LeaveCriticalSection(&g_Ctx.csLock);
@@ -799,10 +825,11 @@ index 8d16b3b..fdf8153 100644
                     LOC(STR_TIMEOUT_ERROR), MB_OK | MB_ICONWARNING);
          InvalidateRect(g_hWndFlyout, NULL, TRUE);
          UpdateLayoutGeometry();
-@@ -7553,6 +8031,41 @@ void RecalcArrowRect() {
+@@ -7553,11 +8046,48 @@ void RecalcArrowRect() {
      g_rcArrowButton.bottom = labelMidY + btnH/2;
  }
  
+-void UpdateLayoutGeometry(int scrollbarOffset) {
 +// fix1: UpdateLayoutGeometry runs on every click and every refresh tick.
 +// Re-moving / re-texting / re-showing the child controls each time forces
 +// them to repaint (visible blink) even when nothing changed, so only touch
@@ -838,10 +865,18 @@ index 8d16b3b..fdf8153 100644
 +        EnableWindow(hChild, enable);
 +}
 +
- void UpdateLayoutGeometry(int scrollbarOffset) {
++void UpdateLayoutGeometry() {
      if (!SafeToAccessUI()) return;
      NetworkStateSnapshot layoutState;
-@@ -7603,15 +8116,15 @@ void UpdateLayoutGeometry(int scrollbarOffset) {
+     CaptureNetworkState(&layoutState);
+-    BOOL showWifiList = (layoutState.networkCount > 0);
++    BOOL showWifiList = g_bListExpanded && layoutState.networkCount > 0;
++    const int scrollbarOffset = GetTotalListHeightForCount(layoutState.networkCount) > LIST_Y_END - LIST_Y_START
++        ? ScaleDpi(16) : 0;
+     int selectedRowIndex = g_SelectedRowIndex;
+     if (!showWifiList || selectedRowIndex < 0 || selectedRowIndex >= layoutState.networkCount) {
+         if (g_hWndButtonConnect && IsWindow(g_hWndButtonConnect))   
+@@ -7603,15 +8133,15 @@ void UpdateLayoutGeometry(int scrollbarOffset) {
          if (!isConnected && !isConnecting) {
              int boxSize = ScaleDpi(13);
              int chkNativeW = boxSize + ScaleDpi(4);
@@ -860,7 +895,7 @@ index 8d16b3b..fdf8153 100644
              g_bShowCheckboxLabel = FALSE;
          }
      }
-@@ -7623,19 +8136,19 @@ void UpdateLayoutGeometry(int scrollbarOffset) {
+@@ -7623,19 +8153,19 @@ void UpdateLayoutGeometry(int scrollbarOffset) {
          // between them briefly exposed the parent's background (white)
          // before the button repainted, since MoveWindow uncovers the old
          // area for one frame. A fixed rect means there's nothing to expose.
@@ -890,7 +925,7 @@ index 8d16b3b..fdf8153 100644
          }
      }
  }
-@@ -8179,12 +8692,18 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+@@ -8179,12 +8709,18 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
              WCHAR failedSsid[33] = {0};
              BOOL havePendingItem = FALSE;
              BOOL hadProfile = FALSE;
@@ -910,7 +945,7 @@ index 8d16b3b..fdf8153 100644
                      item->hasProfile = FALSE;
                  item->connState = CONN_STATE_ERROR;
                  item->operationStartTime = 0;
-@@ -8193,7 +8712,14 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+@@ -8193,7 +8729,14 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
              }
              LeaveCriticalSection(&g_Ctx.csLock);
  
@@ -926,7 +961,7 @@ index 8d16b3b..fdf8153 100644
                  if (isAuthFailure && hadProfile) {
                      Wh_Log(L"Auth failure for '%s' (code 0x%08X) - saved password likely wrong, resetting profile",
                             failedSsid, errorCode);
-@@ -8307,15 +8833,22 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+@@ -8307,15 +8850,22 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
          }
          break;
      }
@@ -957,7 +992,7 @@ index 8d16b3b..fdf8153 100644
      case WM_PAINT: {
          if (!SafeToAccessUI()) break;
          PAINTSTRUCT ps;
-@@ -8474,17 +9007,24 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+@@ -8474,17 +9024,24 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
                  g_rcRefreshButton.left  -= overflow;
              }
  
@@ -990,7 +1025,7 @@ index 8d16b3b..fdf8153 100644
                  RECT rcBtn = g_rcRefreshButton;
                  COLORREF refreshHoverBg = IsHighContrastActive() ? GetThemedSysColor(COLOR_HIGHLIGHT) : (IsDarkEffective()) ? RGB(40, 40, 60) : RGB(220, 238, 252);
                  COLORREF refreshHoverBorder = IsHighContrastActive() ? GetThemedSysColor(COLOR_WINDOWFRAME) : (IsDarkEffective()) ? RGB(60, 60, 120) : RGB(174, 212, 243);
-@@ -8500,13 +9040,24 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+@@ -8500,13 +9057,24 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
              }
              
              if (!drewRefreshHoverImage) {
@@ -1017,7 +1052,7 @@ index 8d16b3b..fdf8153 100644
                                     g_hIconRefreshNormal, normalIconSize, normalIconSize, 0, NULL, DI_NORMAL);
                      } else {
                          ICONINFO ii = {0};
-@@ -8546,7 +9097,7 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+@@ -8546,7 +9114,7 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
                              BYTE nb = (BYTE)(GetBValue(iconTint) * t / 255);
                              pixels[p] = (pixels[p] & 0xFF000000) | ((DWORD)nr << 16) | ((DWORD)ng << 8) | nb;
                          }
@@ -1026,7 +1061,15 @@ index 8d16b3b..fdf8153 100644
                          SelectObject(hdcTmp, hOldBmpTmp);
                          DeleteObject(hBmpTmp);
                          DeleteDC(hdcTmp);
-@@ -8668,11 +9219,14 @@ TextOutW(hdc, ScaleDpi(11), wifiLabelY, LOC(STR_WIFI_HEADER), lstrlenW(LOC(STR_W
+@@ -8619,7 +9187,6 @@ TextOutW(hdc, ScaleDpi(11), wifiLabelY, LOC(STR_WIFI_HEADER), lstrlenW(LOC(STR_W
+                 DeleteObject(hRgnClip);
+                 
+                 int scrollbarOffset = (totalHeight > visibleHeight) ? ScaleDpi(16) : 0;
+-                UpdateLayoutGeometry(scrollbarOffset);  
+                 
+                 for (int i = 0; i < paintNetworkCount; i++) {
+                     RECT rcRow;
+@@ -8668,11 +9235,14 @@ TextOutW(hdc, ScaleDpi(11), wifiLabelY, LOC(STR_WIFI_HEADER), lstrlenW(LOC(STR_W
                          SetTextColor(hdc, IsHighContrastActive()
                              ? ((isSelected || isHovered) ? GetThemedSysColor(COLOR_HIGHLIGHTTEXT) : GetThemedSysColor(COLOR_WINDOWTEXT))
                              : (IsDarkEffective()) ? GetTextColor() : RGB(0, 0, 0));
@@ -1045,7 +1088,7 @@ index 8d16b3b..fdf8153 100644
                          DrawTextW(hdc, LOC(STR_CONNECTED_TEXT), -1, &rcStatus,
                                    DT_RIGHT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                      }
-@@ -8682,10 +9236,10 @@ TextOutW(hdc, ScaleDpi(11), wifiLabelY, LOC(STR_WIFI_HEADER), lstrlenW(LOC(STR_W
+@@ -8682,10 +9252,10 @@ TextOutW(hdc, ScaleDpi(11), wifiLabelY, LOC(STR_WIFI_HEADER), lstrlenW(LOC(STR_W
                          const WCHAR* transitionText = (item->connState == CONN_STATE_CONNECTING)
                              ? LOC(STR_CONNECTING) : LOC(STR_DISCONNECTING);
                          RECT rcTransition;
@@ -1060,7 +1103,7 @@ index 8d16b3b..fdf8153 100644
                          DrawTextW(hdc, transitionText, -1, &rcTransition,
                                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                      }
-@@ -11786,8 +12340,64 @@ static void EnsurePrivacyTextHookInstalled(bool applyNow = true) {
+@@ -11786,8 +12356,64 @@ static void EnsurePrivacyTextHookInstalled(bool applyNow = true) {
  // requested by DirectUI (e.g. on a DPI change) without a fresh SetXML pass.
  static void PrimeNetworkCategoryForNetCenterHost();
  
@@ -1125,7 +1168,7 @@ index 8d16b3b..fdf8153 100644
      if (type == IMAGE_ICON && hInst && name) {
          // DirectUI normally passes MAKEINTRESOURCE, but accept the equivalent
          // numeric string as well for builds that preserve the parsed token.
-@@ -12274,8 +12884,7 @@ static bool HookAll() {
+@@ -12274,8 +12900,7 @@ static bool HookAll() {
              LoadImageW, LoadImageW_Hook, &LoadImageW_Orig);
          if (!g_iconHookInstalled)
              Wh_Log(L"Network Center links: custom icon hook unavailable; using Windows icons");
@@ -1135,7 +1178,7 @@ index 8d16b3b..fdf8153 100644
      // against g_netcenterBase/g_netcenterEnd) costs essentially nothing, so
      // when privacy mode is already on at load time there's no reason to
      // defer installing it until SetXMLFromResource_Hook first observes
-@@ -12645,6 +13254,141 @@ static void InstallStartAllBackHooks() {
+@@ -12645,6 +13270,141 @@ static void InstallStartAllBackHooks() {
  // End 5.2.0 StartAllBack support block
  // ===========================================================================
  
@@ -1277,7 +1320,7 @@ index 8d16b3b..fdf8153 100644
  BOOL Wh_ModInit() {
      Wh_Log(L"=== Wh_ModInit ===");
      DetectWindowsVersion();
-@@ -12671,6 +13415,9 @@ BOOL Wh_ModInit() {
+@@ -12671,6 +13431,9 @@ BOOL Wh_ModInit() {
      // 5.2.0: StartAllBack support hooks, Explorer host only.
      if (g_IsExplorerHost)
          InstallStartAllBackHooks();
@@ -1287,7 +1330,7 @@ index 8d16b3b..fdf8153 100644
  
      // Win7NetworkCenterLinks hooks dui70.dll/LoadImageW process-wide for a
      // Control Panel page that RetroBar.exe can never host; skip it there.
-@@ -12780,6 +13527,9 @@ void Wh_ModSettingsChanged() {
+@@ -12780,6 +13543,9 @@ void Wh_ModSettingsChanged() {
  }
  
  void Wh_ModUninit() {
