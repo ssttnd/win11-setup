@@ -2,7 +2,7 @@
 // @id              win7-battery-flyout-brightness
 // @name            Win7 Battery Flyout Brightness
 // @description     Adds a Windows 7 style "Screen brightness" slider and an "Enable adaptive brightness" checkbox to the legacy battery flyout
-// @version         1.2.2
+// @version         1.2.3
 // @author          ssttnd
 // @github          https://github.com/ssttnd
 // @include         explorer.exe
@@ -720,7 +720,7 @@ static DWORD WINAPI WorkerThread(LPVOID) {
             AdaptiveTick(wmi, als);
             continue;
         }
-        for (;;) {
+        while (!g_workerStop) {
             int set = g_setRequest.exchange(-1);
             if (set >= 0) {
                 bool ok = wmi.Set(set);
@@ -1825,17 +1825,16 @@ void Wh_ModAfterInit() {
 
 void Wh_ModUninit() {
     Wh_Log(L"Uninit");
-    // Never block Explorer's UI thread on unload: bounded waits only.
-    DWORD_PTR res;
-    if (g_hPanel && IsWindow(g_hPanel))
-        SendMessageTimeoutW(g_hPanel, WM_APP_DESTROYPANEL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &res);
-    if (g_hHeader && IsWindow(g_hHeader))
-        SendMessageTimeoutW(g_hHeader, WM_APP_DESTROYPANEL, 0, 0, SMTO_ABORTIFHUNG | SMTO_BLOCK, 1000, &res);
+    // Remove the parent subclasses before destroying children, so a queued
+    // paint cannot recreate a child whose window procedure lives in this DLL.
+    if (g_hFlyout && IsWindow(g_hFlyout)) WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_hFlyout, FlyoutSubclassProc);
+    if (g_hDui && IsWindow(g_hDui)) WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_hDui, DuiSubclassProc);
+    // Destruction must finish on the owning thread before returning to Windhawk.
+    if (g_hPanel && IsWindow(g_hPanel)) SendMessageW(g_hPanel, WM_APP_DESTROYPANEL, 0, 0);
+    if (g_hHeader && IsWindow(g_hHeader)) SendMessageW(g_hHeader, WM_APP_DESTROYPANEL, 0, 0);
     g_hHeader = nullptr;
     g_headEl = nullptr;
     g_hPanel = nullptr;
-    if (g_hDui && IsWindow(g_hDui)) WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_hDui, DuiSubclassProc);
-    if (g_hFlyout && IsWindow(g_hFlyout)) WindhawkUtils::RemoveWindowSubclassFromAnyThread(g_hFlyout, FlyoutSubclassProc);
     g_hDui = nullptr;
     g_hFlyout = nullptr;
     g_spacer = nullptr;
@@ -1847,7 +1846,7 @@ void Wh_ModUninit() {
     g_workerStop = true;
     if (g_hWorkerEvent) SetEvent(g_hWorkerEvent);
     if (g_hWorker) {
-        WaitForSingleObject(g_hWorker, 5000);
+        WaitForSingleObject(g_hWorker, INFINITE);
         CloseHandle(g_hWorker);
         g_hWorker = nullptr;
     }

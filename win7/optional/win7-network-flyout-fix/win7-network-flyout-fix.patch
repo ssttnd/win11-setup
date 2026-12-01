@@ -1,5 +1,5 @@
 diff --git a/win7-network-flyout-recreation.wh.cpp b/win7-network-flyout-recreation.wh.cpp
-index f9e4b76..0285c34 100644
+index 8d16b3b..0786e51 100644
 --- a/win7-network-flyout-recreation.wh.cpp
 +++ b/win7-network-flyout-recreation.wh.cpp
 @@ -1,14 +1,14 @@
@@ -11,7 +11,7 @@ index f9e4b76..0285c34 100644
 +// @id             win7-network-flyout-recreation-fix
 +// @name           Windows 7 Network Flyout Recreation (HiDPI + flicker fix + Enterprise)
 +// @description    Local fork of babamohammed's 5.2.0: DPI-scaled "Connected"/"Connecting" labels, no flicker when clicking networks/buttons, username/password login for WPA2-Enterprise (PEAP-MSCHAPv2) networks, and crisp genuine Win7 icons (refresh, Home/Public/Work) at high DPI
-+// @version        5.2.0-fix6
++// @version        5.2.0-fix7
  // @author         babamohammed
  // @github         https://github.com/babamohammed2022
  // @include        explorer.exe
@@ -105,7 +105,16 @@ index f9e4b76..0285c34 100644
  // -------------------------------------------------------
  // Windows version detection
  // -------------------------------------------------------
-@@ -3716,6 +3769,28 @@ void DetermineLocale() {
+@@ -2890,6 +2943,8 @@ static int   g_iconOfflineNetworkDUIW = 0, g_iconOfflineNetworkDUIH = 0;
+ static int   g_iconNetLocDUICategory = -1;
+ HICON g_hIconSignalBars[6] = { NULL };
+ int   g_PendingConnectIndex = -1;
++// Accessed under g_Ctx.csLock with the pending connection index.
++static BOOL g_PendingEnterpriseNeedsProfile = FALSE;
+ HWND  g_hTooltip = NULL;
+ UINT_PTR g_RefreshTimer = 0;
+ UINT_PTR g_TimeoutTimer = 0;
+@@ -3716,6 +3771,28 @@ void DetermineLocale() {
      }
  }
  
@@ -116,7 +125,7 @@ index f9e4b76..0285c34 100644
 +        L"User name:",
 +        L"Password:",
 +        L"Please enter a user name.",
-+        L"Windows was unable to sign in to this network. Check the user name, password and the server certificate settings of the mod, then try again.",
++        L"Windows was unable to sign in to this network. Check the user name and password. If Windows reports an untrusted server certificate, ask your network administrator for the official Wi-Fi profile or the RADIUS server name and root CA certificate.",
 +    };
 +    static const WCHAR* const ru[ENT_COUNT] = {
 +        L"Безопасность Windows",
@@ -124,7 +133,7 @@ index f9e4b76..0285c34 100644
 +        L"Имя пользователя:",
 +        L"Пароль:",
 +        L"Введите имя пользователя.",
-+        L"Не удалось войти в эту сеть. Проверьте имя пользователя, пароль и настройки проверки сертификата в моде и попробуйте снова.",
++        L"Не удалось войти в эту сеть. Проверьте имя пользователя и пароль. Если Windows сообщает о недоверенном сертификате, запросите у администратора официальный профиль Wi-Fi или имя RADIUS-сервера и корневой сертификат.",
 +    };
 +    if (id < 0 || id >= ENT_COUNT) return L"";
 +    BOOL isRu = g_CurrentLocalePack && PRIMARYLANGID(g_CurrentLocalePack->langId) == LANG_RUSSIAN;
@@ -134,7 +143,7 @@ index f9e4b76..0285c34 100644
  static const WCHAR* SignalQualityToString(ULONG quality) {
      if (quality > 80) return LOC(STR_SIG_EXCELLENT);
      if (quality > 60) return LOC(STR_SIG_GOOD);
-@@ -3898,6 +3973,136 @@ static HICON CreateIconFromBase64PNG(const WCHAR* base64Str, int targetWidth = 0
+@@ -3898,6 +3975,136 @@ static HICON CreateIconFromBase64PNG(const WCHAR* base64Str, int targetWidth = 0
      return hIcon;
  }
  
@@ -271,7 +280,7 @@ index f9e4b76..0285c34 100644
  static HICON CopyNetworkCenterIcon(int resourceId, int targetWidth, int targetHeight) {
      HICON* source = nullptr;
      int* cachedWidth = nullptr;
-@@ -4556,11 +4761,18 @@ static int DetectNetworkLocationCategory(INetworkListManager* pNLMOverride = nul
+@@ -4556,11 +4763,18 @@ static int DetectNetworkLocationCategory(INetworkListManager* pNLMOverride = nul
  // The corresponding GDI+ bitmap cache pointer is stored in *pppOutCache
  // so the caller can pass it to DrawIconBicubic for high-quality scaling.
  static HICON GetNetworkLocationIcon(void*** pppOutCache) {
@@ -291,27 +300,48 @@ index f9e4b76..0285c34 100644
      if (!g_hIconNetLocWork)
          g_hIconNetLocWork = CreateIconFromBase64PNG(NETLOC_WORK_ICON_BASE64, ScaleDpi(35), ScaleDpi(35));
      
-@@ -5660,8 +5872,17 @@ typedef struct {
+@@ -5660,14 +5874,33 @@ typedef struct {
      WCHAR* passwordBuffer;
      DWORD  bufferSize;
      BOOL   confirmed;
 +    // fix2: non-NULL = Enterprise mode (adds a "User name" field, id 104).
 +    WCHAR* userBuffer;
 +    DWORD  userBufferSize;
++    UINT   dpi;
  } PasswordDlgData;
  
++static int PwdDlgScale(const PasswordDlgData* data, int value) {
++    return data && data->dpi ? MulDiv(value, data->dpi, 96) : ScaleDpi(value);
++}
++
 +// fix2: vertical offset of the password row/checkbox in Enterprise mode,
 +// where the user-name row sits above them.
 +static inline int PwdDlgRowShift(const PasswordDlgData* d) {
-+    return (d && d->userBuffer) ? ScaleDpi(32) : 0;
++    return (d && d->userBuffer) ? PwdDlgScale(d, 32) : 0;
 +}
 +
  static BOOL g_bPwdHoverOk     = FALSE;
  static BOOL g_bPwdHoverCancel = FALSE;
  
-@@ -5683,6 +5904,11 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
-             int bx = ScaleDpi(144), by = ScaleDpi(49);
-             int bw = ScaleDpi(245) + 1, bh = ScaleDpi(20) + 1;
+ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lParam) {
+     PasswordDlgData* data = (PasswordDlgData*)GetWindowLongPtrW(hwnd, GWLP_USERDATA);
++    const auto scale = [&data](int value) { return PwdDlgScale(data, value); };
+     switch (uMsg) {
++    case DM_GETDEFID:
++        return data && data->userBuffer ? MAKELRESULT(IDOK, DC_HASDEFID) : 0;
++    case DM_SETDEFID:
++        return 0;
+     case WM_ERASEBKGND: {
+         HDC hdc = (HDC)wParam;
+         COLORREF bg = IsHighContrastActive() ? GetThemedSysColor(COLOR_BTNFACE) : IsDarkEffective() ? RGB(20, 20, 20) : GetSysColor(COLOR_BTNFACE);
+@@ -5680,9 +5913,14 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
+             HPEN hPen = CreatePen(PS_SOLID, 1, RGB(75, 75, 85)); 
+             HPEN hOldPen = (HPEN)SelectObject(hdc, hPen);
+             HBRUSH hOldBr = (HBRUSH)SelectObject(hdc, GetStockObject(NULL_BRUSH));
+-            int bx = ScaleDpi(144), by = ScaleDpi(49);
+-            int bw = ScaleDpi(245) + 1, bh = ScaleDpi(20) + 1;
++            int bx = scale(144), by = scale(49);
++            int bw = scale(245) + 1, bh = scale(20) + 1;
              Rectangle(hdc, bx, by, bx + bw, by + bh);
 +            if (data && data->userBuffer) {
 +                // fix2: second (password) edit box border in Enterprise mode.
@@ -321,16 +351,26 @@ index f9e4b76..0285c34 100644
              SelectObject(hdc, hOldBr);
              SelectObject(hdc, hOldPen);
              DeleteObject(hPen);
-@@ -5763,33 +5989,51 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
+@@ -5752,7 +5990,7 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
+             FreeLibrary(hVanDll);
+         }
+         HDC hdc = GetDC(hwnd);
+-        int ptPx = -MulDiv(9, GetDeviceCaps(hdc, LOGPIXELSY), 72);
++        int ptPx = data->userBuffer ? -scale(12) : -MulDiv(9, GetDeviceCaps(hdc, LOGPIXELSY), 72);
+         ReleaseDC(hwnd, hdc);
+         // Freed in WM_DESTROY below; also defensively freed here in case a
+         // previous instance's WM_DESTROY was somehow skipped, so repeated
+@@ -5763,33 +6001,51 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
              CLEARTYPE_QUALITY, DEFAULT_PITCH | FF_DONTCARE, L"Segoe UI");
          g_hFontPwdDlg = hFontDlg;
          SendMessageW(hwnd, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
 -        HWND hInstr = CreateWindowExW(0, WC_STATICW, LOC(STR_PWD_INSTRUCTIONS),
+-            WS_CHILD|WS_VISIBLE, ScaleDpi(15), ScaleDpi(15), ScaleDpi(380), ScaleDpi(20), hwnd, (HMENU)200, cs->hInstance, NULL);
 +        const BOOL isEnt = (data->userBuffer != NULL);
 +        const int rowShift = PwdDlgRowShift(data);
 +        HWND hInstr = CreateWindowExW(0, WC_STATICW,
 +            isEnt ? EntStr(ENT_INSTR) : LOC(STR_PWD_INSTRUCTIONS),
-             WS_CHILD|WS_VISIBLE, ScaleDpi(15), ScaleDpi(15), ScaleDpi(380), ScaleDpi(20), hwnd, (HMENU)200, cs->hInstance, NULL);
++            WS_CHILD|WS_VISIBLE, scale(15), scale(15), scale(380), scale(isEnt ? 34 : 20), hwnd, (HMENU)200, cs->hInstance, NULL);
          SendMessageW(hInstr, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
 -        
 -        HWND hLabel = CreateWindowExW(0, WC_STATICW, LOC(STR_PWD_LABEL),
@@ -347,25 +387,25 @@ index f9e4b76..0285c34 100644
 +        if (isEnt) {
 +            // fix2: "User name:" row, above the password row.
 +            HWND hUserLabel = CreateWindowExW(0, WC_STATICW, EntStr(ENT_USER),
-+                WS_CHILD|WS_VISIBLE, ScaleDpi(15), ScaleDpi(53), ScaleDpi(125), ScaleDpi(18), hwnd, NULL, cs->hInstance, NULL);
++                WS_CHILD|WS_VISIBLE, scale(15), scale(53), scale(125), scale(18), hwnd, NULL, cs->hInstance, NULL);
 +            SendMessageW(hUserLabel, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
 +            hUserEdit = CreateWindowExW(dwEditExStyle, WC_EDITW, L"",
 +                WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
-+                ScaleDpi(145), ScaleDpi(50), ScaleDpi(245), ScaleDpi(20), hwnd, (HMENU)104, cs->hInstance, NULL);
++                scale(145), scale(50), scale(245), scale(20), hwnd, (HMENU)104, cs->hInstance, NULL);
 +            SendMessageW(hUserEdit, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
 +            SendMessageW(hUserEdit, EM_LIMITTEXT, data->userBufferSize - 1, 0);
 +            if (bDarkPwd) SetWindowTheme(hUserEdit, L"DarkMode_Explorer", NULL);
 +        }
 +
 +        HWND hLabel = CreateWindowExW(0, WC_STATICW, isEnt ? EntStr(ENT_PASS) : LOC(STR_PWD_LABEL),
-+            WS_CHILD|WS_VISIBLE, ScaleDpi(15), ScaleDpi(53) + rowShift, ScaleDpi(125), ScaleDpi(18), hwnd, NULL, cs->hInstance, NULL);
++            WS_CHILD|WS_VISIBLE, scale(15), scale(53) + rowShift, scale(125), scale(18), hwnd, NULL, cs->hInstance, NULL);
 +        SendMessageW(hLabel, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
 +
          HWND hEdit = CreateWindowExW(dwEditExStyle, WC_EDITW, L"",
 -            WS_CHILD|WS_VISIBLE|ES_AUTOHSCROLL,
 -            ScaleDpi(145), ScaleDpi(50), ScaleDpi(245), ScaleDpi(20), hwnd, (HMENU)101, cs->hInstance, NULL);
 +            WS_CHILD|WS_VISIBLE|WS_TABSTOP|ES_AUTOHSCROLL,
-+            ScaleDpi(145), ScaleDpi(50) + rowShift, ScaleDpi(245), ScaleDpi(20), hwnd, (HMENU)101, cs->hInstance, NULL);
++            scale(145), scale(50) + rowShift, scale(245), scale(20), hwnd, (HMENU)101, cs->hInstance, NULL);
          SendMessageW(hEdit, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
          SendMessageW(hEdit, EM_SETPASSWORDCHAR, 0x25CF, 0);
 +        if (isEnt) SendMessageW(hEdit, EM_LIMITTEXT, data->bufferSize - 1, 0);
@@ -376,18 +416,39 @@ index f9e4b76..0285c34 100644
 +
          HWND hCheck = CreateWindowExW(0, WC_BUTTONW, L"",
 -            WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX, ScaleDpi(135), ScaleDpi(80), ScaleDpi(18), ScaleDpi(18), hwnd, (HMENU)102, cs->hInstance, NULL);
-+            WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX, ScaleDpi(135), ScaleDpi(80) + rowShift, ScaleDpi(18), ScaleDpi(18), hwnd, (HMENU)102, cs->hInstance, NULL);
++            WS_CHILD|WS_VISIBLE|BS_AUTOCHECKBOX|(isEnt ? WS_TABSTOP : 0), scale(135), scale(80) + rowShift, scale(18), scale(18), hwnd, (HMENU)102, cs->hInstance, NULL);
          SendMessageW(hCheck, BM_SETCHECK, BST_CHECKED, 0);
          if (bDarkPwd) SetWindowTheme(hCheck, L"DarkMode_Explorer", NULL);
 -        
 +
          HWND hCheckText = CreateWindowExW(0, WC_STATICW, LOC(STR_PWD_HIDE_CHARS),
 -            WS_CHILD|WS_VISIBLE|SS_NOTIFY, ScaleDpi(156), ScaleDpi(80), ScaleDpi(200), ScaleDpi(18), hwnd, (HMENU)103, cs->hInstance, NULL);
-+            WS_CHILD|WS_VISIBLE|SS_NOTIFY, ScaleDpi(156), ScaleDpi(80) + rowShift, ScaleDpi(200), ScaleDpi(18), hwnd, (HMENU)103, cs->hInstance, NULL);
++            WS_CHILD|WS_VISIBLE|SS_NOTIFY, scale(156), scale(80) + rowShift, scale(200), scale(18), hwnd, (HMENU)103, cs->hInstance, NULL);
          SendMessageW(hCheckText, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
          
          if (bDarkPwd) {
-@@ -6003,8 +6247,19 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
+@@ -5799,15 +6055,15 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
+         }
+         
+         RECT rcClient; GetClientRect(hwnd, &rcClient);
+-        int btnW = ScaleDpi(85), btnH = ScaleDpi(24), btnY = rcClient.bottom - ScaleDpi(35);
++        int btnW = scale(85), btnH = scale(24), btnY = rcClient.bottom - scale(35);
+         HWND hBtnOk = CreateWindowExW(0, WC_BUTTONW, LOC(STR_PWD_OK),
+-            WS_CHILD|WS_VISIBLE|(bOwnerDrawPwdBtn ? BS_OWNERDRAW : BS_DEFPUSHBUTTON),
+-            rcClient.right - btnW - ScaleDpi(15), btnY, btnW, btnH, hwnd, (HMENU)IDOK, cs->hInstance, NULL);
++            WS_CHILD|WS_VISIBLE|(isEnt ? WS_TABSTOP : 0)|(bOwnerDrawPwdBtn ? BS_OWNERDRAW : BS_DEFPUSHBUTTON),
++            rcClient.right - btnW - scale(15), btnY, btnW, btnH, hwnd, (HMENU)IDOK, cs->hInstance, NULL);
+         SendMessageW(hBtnOk, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
+         if (bDarkPwd) SetWindowTheme(hBtnOk, L"DarkMode_Explorer", NULL);
+         HWND hBtnCancel = CreateWindowExW(0, WC_BUTTONW, LOC(STR_PWD_CANCEL),
+-            WS_CHILD|WS_VISIBLE|(bOwnerDrawPwdBtn ? BS_OWNERDRAW : 0),
+-            rcClient.right - (btnW * 2) - ScaleDpi(25), btnY, btnW, btnH,
++            WS_CHILD|WS_VISIBLE|(isEnt ? WS_TABSTOP : 0)|(bOwnerDrawPwdBtn ? BS_OWNERDRAW : 0),
++            rcClient.right - (btnW * 2) - scale(25), btnY, btnW, btnH,
+             hwnd, (HMENU)IDCANCEL, cs->hInstance, NULL);
+         SendMessageW(hBtnCancel, WM_SETFONT, (WPARAM)hFontDlg, TRUE);
+         if (bDarkPwd) SetWindowTheme(hBtnCancel, L"DarkMode_Explorer", NULL);
+@@ -6003,8 +6259,19 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
              return 0;
          }
          if (LOWORD(wParam) == IDOK) {
@@ -409,7 +470,7 @@ index f9e4b76..0285c34 100644
                  WCHAR* p = data->passwordBuffer;
                  while (*p == L' ' || *p == L'\t') p++;
                  if (*p == L'\0') {
-@@ -6036,7 +6291,8 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
+@@ -6036,7 +6303,8 @@ LRESULT CALLBACK Win7PasswordWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM
      return DefWindowProcW(hwnd, uMsg, wParam, lParam);
  }
  
@@ -419,31 +480,47 @@ index f9e4b76..0285c34 100644
      if (!SafeToAccessUI()) return FALSE;
      g_inPasswordPrompt = TRUE;
      HINSTANCE hInst = HINST_THISCOMPONENT;
-@@ -6060,7 +6316,7 @@ BOOL PromptNetworkPassword(HWND hParent, WCHAR* passwordBuffer, DWORD bufferSize
+@@ -6060,7 +6328,9 @@ BOOL PromptNetworkPassword(HWND hParent, WCHAR* passwordBuffer, DWORD bufferSize
          }
      }
      
 -    PasswordDlgData data = { passwordBuffer, bufferSize, FALSE };
-+    PasswordDlgData data = { passwordBuffer, bufferSize, FALSE, userBuffer, userBufferSize };
++    HWND anchor = hParent ? hParent : FindWindowW(L"Shell_TrayWnd", NULL);
++    UINT dpi = userBuffer && anchor ? GetDpiForWindow(anchor) : 0;
++    PasswordDlgData data = { passwordBuffer, bufferSize, FALSE, userBuffer, userBufferSize, dpi };
      RECT rcWork;
      HMONITOR hMon = MonitorFromWindow(hParent ? hParent : FindWindowW(L"Shell_TrayWnd", NULL), MONITOR_DEFAULTTONEAREST);
      MONITORINFO mi = { sizeof(mi) };
-@@ -6068,11 +6324,11 @@ BOOL PromptNetworkPassword(HWND hParent, WCHAR* passwordBuffer, DWORD bufferSize
+@@ -6068,13 +6338,22 @@ BOOL PromptNetworkPassword(HWND hParent, WCHAR* passwordBuffer, DWORD bufferSize
          rcWork = mi.rcWork;
      else
          SystemParametersInfoW(SPI_GETWORKAREA, 0, &rcWork, 0);
 -    int dlgW=ScaleDpi(420), dlgH=ScaleDpi(180);
 -    
-+    int dlgW=ScaleDpi(420), dlgH=ScaleDpi(180) + PwdDlgRowShift(&data);
++    const DWORD style = WS_POPUP | WS_CAPTION | WS_SYSMENU;
++    const DWORD exStyle = WS_EX_DLGMODALFRAME | WS_EX_WINDOWEDGE | WS_EX_TOPMOST;
++    int dlgW = PwdDlgScale(&data, 420);
++    int dlgH = PwdDlgScale(&data, 180) + PwdDlgRowShift(&data);
++    if (userBuffer) {
++        // Reserve the full client area even with a thick themed caption and frame.
++        RECT frame = {0, 0, dlgW, dlgH};
++        if (AdjustWindowRectExForDpi(&frame, style, FALSE, exStyle, dpi ? dpi : g_dpi)) {
++            dlgW = frame.right - frame.left;
++            dlgH = frame.bottom - frame.top;
++        }
++    }
 +
      HWND hDlg = CreateWindowExW(
-         WS_EX_DLGMODALFRAME|WS_EX_WINDOWEDGE|WS_EX_TOPMOST,
+-        WS_EX_DLGMODALFRAME|WS_EX_WINDOWEDGE|WS_EX_TOPMOST,
 -        wc.lpszClassName, LOC(STR_PWD_TITLE),
-+        wc.lpszClassName, userBuffer ? EntStr(ENT_TITLE) : LOC(STR_PWD_TITLE),
-         WS_POPUP|WS_CAPTION|WS_SYSMENU,
-         rcWork.right-dlgW-10, rcWork.bottom-dlgH-5, dlgW,dlgH,
+-        WS_POPUP|WS_CAPTION|WS_SYSMENU,
+-        rcWork.right-dlgW-10, rcWork.bottom-dlgH-5, dlgW,dlgH,
++        exStyle, wc.lpszClassName, userBuffer ? EntStr(ENT_TITLE) : LOC(STR_PWD_TITLE), style,
++        std::max(rcWork.left, rcWork.right - dlgW - 10), std::max(rcWork.top, rcWork.bottom - dlgH - 5), dlgW, dlgH,
          hParent, NULL, hInst, &data);
-@@ -6096,6 +6352,9 @@ BOOL PromptNetworkPassword(HWND hParent, WCHAR* passwordBuffer, DWORD bufferSize
+     
+     if (!hDlg) {
+@@ -6096,6 +6375,9 @@ BOOL PromptNetworkPassword(HWND hParent, WCHAR* passwordBuffer, DWORD bufferSize
          BOOL got = GetMessageW(&msg, NULL, 0, 0);
          if (got == 0) { quitting = TRUE; break; }
          if (got == -1) break;
@@ -453,7 +530,7 @@ index f9e4b76..0285c34 100644
          TranslateMessage(&msg);
          DispatchMessageW(&msg);
      }
-@@ -6208,6 +6467,128 @@ void BuildWlanProfileXml(const WifiNetworkItem* item, const WCHAR* password, BOO
+@@ -6208,6 +6490,128 @@ void BuildWlanProfileXml(const WifiNetworkItem* item, const WCHAR* password, BOO
      SecureZeroMemory(escapedPwd, sizeof(escapedPwd));
  }
  
@@ -582,7 +659,7 @@ index f9e4b76..0285c34 100644
  static BOOL XmlTagEqualsCI(const WCHAR* xml, const WCHAR* tagName, const WCHAR* expectedValue) {
      if (!xml || !tagName || !expectedValue) return FALSE;
      WCHAR openTag[64] = {0};
-@@ -6274,6 +6655,8 @@ static unsigned int __stdcall AsyncConnectThreadProc(void* pParam) {
+@@ -6274,6 +6678,8 @@ static unsigned int __stdcall AsyncConnectThreadProc(void* pParam) {
          explicit CtxGuard(AsyncConnectContext* c) : ctx_(c) {}
          ~CtxGuard() {
              SecureZeroMemory(ctx_->password, sizeof(ctx_->password));
@@ -591,7 +668,7 @@ index f9e4b76..0285c34 100644
              free(ctx_);
          }
      } ctxGuard(ctx);
-@@ -6299,8 +6682,35 @@ static unsigned int __stdcall AsyncConnectThreadProc(void* pParam) {
+@@ -6299,8 +6705,35 @@ static unsigned int __stdcall AsyncConnectThreadProc(void* pParam) {
  
      DWORD dwResult = ERROR_SUCCESS;
      DWORD dwReason = 0;
@@ -629,7 +706,7 @@ index f9e4b76..0285c34 100644
          WCHAR xmlProfile[2048] = {0};
          // Captured on the UI thread in AskForPasswordAndConnect - see the
          // comment on AsyncConnectContext::autoConnect. Do NOT read
-@@ -6421,7 +6831,20 @@ static BOOL AskForPasswordAndConnect(int index) {
+@@ -6421,7 +6854,20 @@ static BOOL AskForPasswordAndConnect(int index) {
      ctx->autoConnect = (g_hWndCheckboxConnect && IsWindow(g_hWndCheckboxConnect) &&
                          SendMessageW(g_hWndCheckboxConnect, BM_GETCHECK, 0, 0) == BST_CHECKED);
      BOOL needsPassword = (item.isSecured && !item.hasProfile);
@@ -651,7 +728,12 @@ index f9e4b76..0285c34 100644
          WCHAR password[65] = {0};
          if (!PromptNetworkPassword(g_hWndFlyout, password, ARRAYSIZE(password) - 1)) {
              LogSsidSafe(L"User cancelled password for", ctx->ssid);
-@@ -6472,6 +6895,8 @@ static BOOL AskForPasswordAndConnect(int index) {
+@@ -6468,10 +6914,13 @@ static BOOL AskForPasswordAndConnect(int index) {
+         g_NetworkList[resolvedIndex].connState = CONN_STATE_CONNECTING;
+         g_NetworkList[resolvedIndex].operationStartTime = GetTickCount();
+         g_PendingConnectIndex = resolvedIndex;
++        g_PendingEnterpriseNeedsProfile = ctx->isEnterprise && needsPassword;
+     }
      LeaveCriticalSection(&g_Ctx.csLock);
      if (resolvedIndex < 0) {
          SecureZeroMemory(ctx->password, sizeof(ctx->password));
@@ -660,7 +742,7 @@ index f9e4b76..0285c34 100644
          free(ctx);
          return FALSE;
      }
-@@ -6500,6 +6925,8 @@ static BOOL AskForPasswordAndConnect(int index) {
+@@ -6500,6 +6949,8 @@ static BOOL AskForPasswordAndConnect(int index) {
              g_PendingConnectIndex = -1;
          LeaveCriticalSection(&g_Ctx.csLock);
          SecureZeroMemory(ctx->password, sizeof(ctx->password));
@@ -669,11 +751,12 @@ index f9e4b76..0285c34 100644
          free(ctx);
          return FALSE;
      }
-@@ -6696,9 +7123,20 @@ void CheckConnectionTimeouts() {
+@@ -6696,9 +7147,22 @@ void CheckConnectionTimeouts() {
          }
          return;
      }
 +    BOOL timedOutEnterprise = FALSE;
++    BOOL removeTimedOutProfile = FALSE;
 +    WCHAR timedOutSsid[33] = {0};
 +    GUID timedOutIfGuid = {0};
      if ((now - item->operationStartTime) > CONNECTION_TIMEOUT_MS) {
@@ -684,20 +767,21 @@ index f9e4b76..0285c34 100644
 +        // can't show; remember it so the profile can be dropped below.
 +        if (item->isSecured && IsEnterpriseAuth(item->authAlgorithm)) {
 +            timedOutEnterprise = TRUE;
++            removeTimedOutProfile = g_PendingEnterpriseNeedsProfile;
 +            StringCchCopyW(timedOutSsid, ARRAYSIZE(timedOutSsid), item->ssid);
 +            timedOutIfGuid = item->interfaceGuid;
 +        }
          item->connState = CONN_STATE_ERROR;
          item->operationStartTime = 0;
          g_PendingConnectIndex = -1;
-@@ -6709,8 +7147,13 @@ void CheckConnectionTimeouts() {
+@@ -6709,8 +7173,13 @@ void CheckConnectionTimeouts() {
          doTimeoutMsg = TRUE;
      }
      LeaveCriticalSection(&g_Ctx.csLock);
 +    if (timedOutEnterprise && g_Ctx.hWlanClient) {
 +        WlanDisconnect(g_Ctx.hWlanClient, &timedOutIfGuid, NULL);
-+        WlanDeleteProfile(g_Ctx.hWlanClient, &timedOutIfGuid, timedOutSsid, NULL);
-+        Wh_Log(L"Enterprise connect timed out for '%s', profile deleted", timedOutSsid);
++        if (removeTimedOutProfile)
++            WlanDeleteProfile(g_Ctx.hWlanClient, &timedOutIfGuid, timedOutSsid, NULL);
 +    }
      if (doTimeoutMsg && g_hWndFlyout && IsWindow(g_hWndFlyout)) {
 -        MessageBoxW(g_hWndFlyout, LOC(STR_CONNECTION_TIMEOUT_MSG), 
@@ -705,7 +789,7 @@ index f9e4b76..0285c34 100644
                     LOC(STR_TIMEOUT_ERROR), MB_OK | MB_ICONWARNING);
          InvalidateRect(g_hWndFlyout, NULL, TRUE);
          UpdateLayoutGeometry();
-@@ -7553,6 +7996,38 @@ void RecalcArrowRect() {
+@@ -7553,6 +8022,38 @@ void RecalcArrowRect() {
      g_rcArrowButton.bottom = labelMidY + btnH/2;
  }
  
@@ -744,7 +828,7 @@ index f9e4b76..0285c34 100644
  void UpdateLayoutGeometry(int scrollbarOffset) {
      if (!SafeToAccessUI()) return;
      NetworkStateSnapshot layoutState;
-@@ -7603,15 +8078,15 @@ void UpdateLayoutGeometry(int scrollbarOffset) {
+@@ -7603,15 +8104,15 @@ void UpdateLayoutGeometry(int scrollbarOffset) {
          if (!isConnected && !isConnecting) {
              int boxSize = ScaleDpi(13);
              int chkNativeW = boxSize + ScaleDpi(4);
@@ -763,7 +847,7 @@ index f9e4b76..0285c34 100644
              g_bShowCheckboxLabel = FALSE;
          }
      }
-@@ -7623,19 +8098,19 @@ void UpdateLayoutGeometry(int scrollbarOffset) {
+@@ -7623,19 +8124,19 @@ void UpdateLayoutGeometry(int scrollbarOffset) {
          // between them briefly exposed the parent's background (white)
          // before the button repainted, since MoveWindow uncovers the old
          // area for one frame. A fixed rect means there's nothing to expose.
@@ -793,36 +877,34 @@ index f9e4b76..0285c34 100644
          }
      }
  }
-@@ -8179,11 +8654,15 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+@@ -8179,12 +8680,18 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
              WCHAR failedSsid[33] = {0};
              BOOL havePendingItem = FALSE;
              BOOL hadProfile = FALSE;
 +            BOOL failedIsEnterprise = FALSE;
++            BOOL removeFailedProfile = FALSE;
 +            GUID failedIfGuid = {0};
              EnterCriticalSection(&g_Ctx.csLock);
              if (g_PendingConnectIndex >= 0 && g_PendingConnectIndex < g_NetworkCount) {
                  WifiNetworkItem* item = &g_NetworkList[g_PendingConnectIndex];
                  StringCchCopyW(failedSsid, ARRAYSIZE(failedSsid), item->ssid);
                  hadProfile = item->hasProfile;
+-                if (isAuthFailure && item->hasProfile)
 +                failedIsEnterprise = item->isSecured && IsEnterpriseAuth(item->authAlgorithm);
 +                failedIfGuid = item->interfaceGuid;
-                 if (isAuthFailure && item->hasProfile)
++                removeFailedProfile = failedIsEnterprise && g_PendingEnterpriseNeedsProfile;
++                if (removeFailedProfile || (isAuthFailure && !failedIsEnterprise))
                      item->hasProfile = FALSE;
                  item->connState = CONN_STATE_ERROR;
-@@ -8193,7 +8672,20 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+                 item->operationStartTime = 0;
+@@ -8193,7 +8700,14 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
              }
              LeaveCriticalSection(&g_Ctx.csLock);
  
 -            if (havePendingItem) {
-+            if (havePendingItem && failedIsEnterprise && (isAuthFailure || !hadProfile)) {
-+                // fix2: 802.1X sign-in failed (wrong credentials, or the
-+                // server certificate didn't pass validation). Drop the
-+                // profile so the next click asks for credentials again -
-+                // otherwise Windows retries the stored ones / waits for a
-+                // prompt this setup can't show.
-+                Wh_Log(L"Enterprise sign-in failed for '%s' (code 0x%08X), deleting profile",
-+                       failedSsid, errorCode);
-+                if (g_Ctx.hWlanClient)
++            if (havePendingItem && failedIsEnterprise) {
++                // Only clean up profiles provisioned by this connection attempt.
++                if (removeFailedProfile && g_Ctx.hWlanClient)
 +                    WlanDeleteProfile(g_Ctx.hWlanClient, &failedIfGuid, failedSsid, NULL);
 +                WCHAR entMsg[512];
 +                StringCchPrintfW(entMsg, ARRAYSIZE(entMsg), L"%s\n\n(0x%08X)", EntStr(ENT_FAILED), errorCode);
@@ -831,7 +913,7 @@ index f9e4b76..0285c34 100644
                  if (isAuthFailure && hadProfile) {
                      Wh_Log(L"Auth failure for '%s' (code 0x%08X) - saved password likely wrong, resetting profile",
                             failedSsid, errorCode);
-@@ -8307,15 +8799,22 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+@@ -8307,15 +8821,22 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
          }
          break;
      }
@@ -862,7 +944,7 @@ index f9e4b76..0285c34 100644
      case WM_PAINT: {
          if (!SafeToAccessUI()) break;
          PAINTSTRUCT ps;
-@@ -8474,17 +8973,24 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+@@ -8474,17 +8995,24 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
                  g_rcRefreshButton.left  -= overflow;
              }
  
@@ -895,7 +977,7 @@ index f9e4b76..0285c34 100644
                  RECT rcBtn = g_rcRefreshButton;
                  COLORREF refreshHoverBg = IsHighContrastActive() ? GetThemedSysColor(COLOR_HIGHLIGHT) : (IsDarkEffective()) ? RGB(40, 40, 60) : RGB(220, 238, 252);
                  COLORREF refreshHoverBorder = IsHighContrastActive() ? GetThemedSysColor(COLOR_WINDOWFRAME) : (IsDarkEffective()) ? RGB(60, 60, 120) : RGB(174, 212, 243);
-@@ -8500,13 +9006,24 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+@@ -8500,13 +9028,24 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
              }
              
              if (!drewRefreshHoverImage) {
@@ -922,7 +1004,7 @@ index f9e4b76..0285c34 100644
                                     g_hIconRefreshNormal, normalIconSize, normalIconSize, 0, NULL, DI_NORMAL);
                      } else {
                          ICONINFO ii = {0};
-@@ -8546,7 +9063,7 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
+@@ -8546,7 +9085,7 @@ LRESULT CALLBACK FlyoutWndProc(HWND hwnd, UINT uMsg, WPARAM wParam, LPARAM lPara
                              BYTE nb = (BYTE)(GetBValue(iconTint) * t / 255);
                              pixels[p] = (pixels[p] & 0xFF000000) | ((DWORD)nr << 16) | ((DWORD)ng << 8) | nb;
                          }
@@ -931,7 +1013,7 @@ index f9e4b76..0285c34 100644
                          SelectObject(hdcTmp, hOldBmpTmp);
                          DeleteObject(hBmpTmp);
                          DeleteDC(hdcTmp);
-@@ -8668,11 +9185,14 @@ TextOutW(hdc, ScaleDpi(11), wifiLabelY, LOC(STR_WIFI_HEADER), lstrlenW(LOC(STR_W
+@@ -8668,11 +9207,14 @@ TextOutW(hdc, ScaleDpi(11), wifiLabelY, LOC(STR_WIFI_HEADER), lstrlenW(LOC(STR_W
                          SetTextColor(hdc, IsHighContrastActive()
                              ? ((isSelected || isHovered) ? GetThemedSysColor(COLOR_HIGHLIGHTTEXT) : GetThemedSysColor(COLOR_WINDOWTEXT))
                              : (IsDarkEffective()) ? GetTextColor() : RGB(0, 0, 0));
@@ -950,7 +1032,7 @@ index f9e4b76..0285c34 100644
                          DrawTextW(hdc, LOC(STR_CONNECTED_TEXT), -1, &rcStatus,
                                    DT_RIGHT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                      }
-@@ -8682,10 +9202,10 @@ TextOutW(hdc, ScaleDpi(11), wifiLabelY, LOC(STR_WIFI_HEADER), lstrlenW(LOC(STR_W
+@@ -8682,10 +9224,10 @@ TextOutW(hdc, ScaleDpi(11), wifiLabelY, LOC(STR_WIFI_HEADER), lstrlenW(LOC(STR_W
                          const WCHAR* transitionText = (item->connState == CONN_STATE_CONNECTING)
                              ? LOC(STR_CONNECTING) : LOC(STR_DISCONNECTING);
                          RECT rcTransition;
@@ -965,7 +1047,7 @@ index f9e4b76..0285c34 100644
                          DrawTextW(hdc, transitionText, -1, &rcTransition,
                                    DT_LEFT | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX);
                      }
-@@ -11786,8 +12306,64 @@ static void EnsurePrivacyTextHookInstalled(bool applyNow = true) {
+@@ -11786,8 +12328,64 @@ static void EnsurePrivacyTextHookInstalled(bool applyNow = true) {
  // requested by DirectUI (e.g. on a DPI change) without a fresh SetXML pass.
  static void PrimeNetworkCategoryForNetCenterHost();
  
@@ -1030,7 +1112,7 @@ index f9e4b76..0285c34 100644
      if (type == IMAGE_ICON && hInst && name) {
          // DirectUI normally passes MAKEINTRESOURCE, but accept the equivalent
          // numeric string as well for builds that preserve the parsed token.
-@@ -12274,8 +12850,7 @@ static bool HookAll() {
+@@ -12274,8 +12872,7 @@ static bool HookAll() {
              LoadImageW, LoadImageW_Hook, &LoadImageW_Orig);
          if (!g_iconHookInstalled)
              Wh_Log(L"Network Center links: custom icon hook unavailable; using Windows icons");
@@ -1040,7 +1122,7 @@ index f9e4b76..0285c34 100644
      // against g_netcenterBase/g_netcenterEnd) costs essentially nothing, so
      // when privacy mode is already on at load time there's no reason to
      // defer installing it until SetXMLFromResource_Hook first observes
-@@ -12645,6 +13220,141 @@ static void InstallStartAllBackHooks() {
+@@ -12645,6 +13242,141 @@ static void InstallStartAllBackHooks() {
  // End 5.2.0 StartAllBack support block
  // ===========================================================================
  
@@ -1182,7 +1264,7 @@ index f9e4b76..0285c34 100644
  BOOL Wh_ModInit() {
      Wh_Log(L"=== Wh_ModInit ===");
      DetectWindowsVersion();
-@@ -12671,6 +13381,9 @@ BOOL Wh_ModInit() {
+@@ -12671,6 +13403,9 @@ BOOL Wh_ModInit() {
      // 5.2.0: StartAllBack support hooks, Explorer host only.
      if (g_IsExplorerHost)
          InstallStartAllBackHooks();
@@ -1192,7 +1274,7 @@ index f9e4b76..0285c34 100644
  
      // Win7NetworkCenterLinks hooks dui70.dll/LoadImageW process-wide for a
      // Control Panel page that RetroBar.exe can never host; skip it there.
-@@ -12780,6 +13493,9 @@ void Wh_ModSettingsChanged() {
+@@ -12780,6 +13515,9 @@ void Wh_ModSettingsChanged() {
  }
  
  void Wh_ModUninit() {

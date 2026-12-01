@@ -232,7 +232,7 @@ class App : ApplicationContext
     readonly System.Windows.Forms.Timer reapplyTimer = new System.Windows.Forms.Timer { Interval = 1500 };
     ManagementEventWatcher acWatch;
 
-    public App()
+    public App(bool enableFanGuard)
     {
         I = this; Directory.CreateDirectory(Dir);
         ui = new WindowsFormsSynchronizationContext(); SynchronizationContext.SetSynchronizationContext(ui);
@@ -264,7 +264,7 @@ class App : ApplicationContext
         }
         catch (Exception ex) { Log("APGeEvent watch: " + ex.Message); }
         guard.Interval = 5000; guard.Tick += (s, e) => Enforce(); guard.Start();
-        FanGuard.Start(() => mode);
+        if (enableFanGuard) FanGuard.Start(() => mode);
     }
 
     void Next()
@@ -514,7 +514,7 @@ static class Program
         bool created; var mx = new Mutex(true, "AcerPowerMode_single", out created);
         if (!created) return 0;
         Application.EnableVisualStyles();
-        Application.Run(new App());
+        Application.Run(new App(Array.IndexOf(args, "--fan-guard") >= 0));
         GC.KeepAlive(mx);
         return 0;
     }

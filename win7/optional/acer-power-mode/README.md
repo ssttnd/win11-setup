@@ -70,3 +70,5 @@ Unregister-ScheduledTask AcerPowerMode -Confirm:$false
 Stop-Process -Name AcerPowerMode -Force
 Remove-Item 'C:\Program Files\AcerPowerMode','C:\ProgramData\AcerPowerMode' -Recurse -Force
 ```
+
+По умолчанию вентиляторами управляет прошивка. Режимы питания и значок в трее работают без быстрого опроса EC. Для прежнего экспериментального режима управления вентиляторами запустите `AcerPowerMode.exe --fan-guard`.
