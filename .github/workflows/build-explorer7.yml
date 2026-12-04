@@ -1,0 +1,61 @@
+# Builds explorer7 (Windows 7 explorer.exe wrapper, GPLv3) from source, because the Windows 11 fork
+# publishes no binaries. Steps mirror the upstream msbuild.yml. The artifact is used by the Shell module.
+name: build-explorer7
+on:
+  workflow_dispatch:
+    inputs:
+      ref:
+        description: explorer7-w11 commit, tag or branch
+        default: main
+  push:
+    paths: ['.github/workflows/build-explorer7.yml']
+permissions:
+  contents: write   # to publish the build as a release the Shell module downloads by pinned hash
+jobs:
+  build:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          repository: EnzoRedstone/explorer7-w11
+          ref: ${{ github.event.inputs.ref || 'main' }}
+          submodules: 'true'
+      - uses: ilammy/msvc-dev-cmd@v1.13.0
+        with:
+          arch: amd64
+      - name: Clone minhook
+        run: git clone https://github.com/TsudaKageyu/minhook.git
+      - name: Build minhook
+        shell: cmd
+        run: |
+          cd .\minhook\build\VC17\
+          msbuild MinHookVC17.sln /p:Configuration=Release /p:Platform=x64
+          copy /Y .\lib\Release\libMinHook.x64.lib ..\..\..\explorerwrapper\
+      - name: Compile explorerwrapper
+        run: msbuild explorerwrapper.sln /p:Configuration=Release /p:Platform=x64
+      - name: Collect
+        shell: pwsh
+        run: |
+          New-Item out -ItemType Directory | Out-Null
+          Copy-Item .\Release\* out -Recurse
+          foreach ($f in 'Import Me.reg','README.md','README.txt') { if (Test-Path $f) { Copy-Item $f out } }
+          if (Test-Path theme) { Copy-Item theme out\theme -Recurse }
+          git log -1 --format='%H %cd %s' | Set-Content out\SOURCE_COMMIT.txt
+          Get-ChildItem out -Recurse -File | ForEach-Object { '{0}  {1}' -f (Get-FileHash $_.FullName -Algorithm SHA256).Hash, $_.FullName.Substring((Resolve-Path out).Path.Length + 1) }
+      - uses: actions/upload-artifact@v4
+        with:
+          name: explorer7-x64
+          path: out
+      - name: Publish release
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $sha = (git rev-parse HEAD).Trim()
+          $tag = "explorer7-w11-$($sha.Substring(0,7))"
+          Compress-Archive out\* explorer7-x64.zip
+          Copy-Item out\wrp64.dll wrp64.dll
+          $notes = "explorer7 wrapper (GPLv3) built from https://github.com/EnzoRedstone/explorer7-w11/commit/$sha by run ${{ github.run_id }}. Contains no Microsoft files."
+          gh release delete $tag -R ${{ github.repository }} -y --cleanup-tag 2>$null
+          gh release create $tag wrp64.dll explorer7-x64.zip -R ${{ github.repository }} --title $tag --notes $notes
+          Get-FileHash wrp64.dll, explorer7-x64.zip -Algorithm SHA256 | ForEach-Object { "$($_.Hash)  $(Split-Path $_.Path -Leaf)" }
